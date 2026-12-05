@@ -41,7 +41,11 @@ describe("login", () => {
     expect(result.stdout).toContain(`Logged in as ${EMAIL} (read_write) on ${fake.url}`);
     expect(result.stdout).toContain("Token: tid1 (prefix tok_exampl), expires ");
     expect(result.stdout).toContain(`Saved config: ${sandbox.configPath}`);
-    expect(result.stderr).toBe("");
+    if (process.platform === "win32") {
+      expect(result.stderr).toContain("Windows ACLs apply");
+    } else {
+      expect(result.stderr).toBe("");
+    }
 
     const config = saved();
     expect(config).toMatchObject({ server: fake.url, token_id: "tid1", email: EMAIL, scope: "read_write", label: "evalctl@testhost" });

@@ -407,9 +407,14 @@ function npm(args, options) {
   return execFileSync(isWindows ? "npm.cmd" : "npm", quoted, { encoding: "utf8", shell: isWindows, ...options });
 }
 
+function canonicalPath(path) {
+  const real = typeof realpathSync.native === "function" ? realpathSync.native(path) : realpathSync(path);
+  return isWindows ? real.toLowerCase() : real;
+}
+
 function isGitRoot(root) {
   try {
-    return realpathSync(git(root, ["rev-parse", "--show-toplevel"]).trim()) === realpathSync(root);
+    return canonicalPath(git(root, ["rev-parse", "--show-toplevel"]).trim()) === canonicalPath(root);
   } catch {
     return false;
   }
