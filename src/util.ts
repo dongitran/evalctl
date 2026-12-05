@@ -1,0 +1,92 @@
+export type JsonObject = Record<string, unknown>;
+
+export function isObject(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function asObject(value: unknown): JsonObject {
+  return isObject(value) ? value : {};
+}
+
+export function asArray(value: unknown): unknown[] {
+  return Array.isArray(value) ? (value as unknown[]) : [];
+}
+
+export function asString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+/** A trimmed, non-empty string, or undefined. */
+export function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed === "" ? undefined : trimmed;
+}
+
+/** Every string element of an array, in order; anything else is dropped. */
+export function stringList(value: unknown): string[] {
+  return asArray(value).filter((item): item is string => typeof item === "string");
+}
+
+/** Display text for a table cell or a summary line: null and undefined show as a dash. */
+export function cellText(value: unknown, fallback = "-"): string {
+  if (value === null || value === undefined) {
+    return fallback;
+  }
+  if (typeof value === "string") {
+    return value;
+  }
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
+    return String(value);
+  }
+  return JSON.stringify(value);
+}
+
+/** `YYYY-MM-DDTHH:MM:SSZ`, the second-resolution UTC stamp stored in config and state files. */
+export function utcNowIso(now: Date = new Date()): string {
+  return now.toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+/** Comma-separated and repeated values flattened into one de-duplicated list that keeps first-seen order. */
+export function splitCsvList(items: readonly string[] | undefined): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of items ?? []) {
+    for (const part of String(raw).split(",")) {
+      const value = part.trim();
+      if (value !== "" && !seen.has(value)) {
+        seen.add(value);
+        result.push(value);
+      }
+    }
+  }
+  return result;
+}
+
+// C0 controls (except tab and newline when `keepLayout`), DEL and C1 controls. Server-provided text reaches a
+// terminal through these helpers, and a stray escape byte must not be able to rewrite the user's screen.
+// eslint-disable-next-line no-control-regex -- matching control characters is the whole point
+const CONTROL_ALL = /[\u0000-\u001f\u007f-\u009f]/g;
+// eslint-disable-next-line no-control-regex -- matching control characters is the whole point
+const CONTROL_KEEP_LAYOUT = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
+
+/** One line of safe text: every control character, newlines included, becomes a space. */
+export function oneLine(value: string): string {
+  return value.replace(CONTROL_ALL, " ");
+}
+
+/** Multi-line text with only the dangerous control characters removed (tabs, newlines and CR stay). */
+export function stripControls(value: string): string {
+  return value.replace(CONTROL_KEEP_LAYOUT, "");
+}
+
+export function truncate(value: string, max: number): string {
+  const chars = Array.from(value);
+  return chars.length <= max ? value : `${chars.slice(0, Math.max(0, max - 1)).join("")}\u2026`;
+}
+
+export function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}

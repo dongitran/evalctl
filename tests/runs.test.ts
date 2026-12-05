@@ -1,0 +1,240 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { addScenario } from "./helpers/fake-evaluation.js";
+import { startFakeServer, type FakeServer } from "./helpers/fake-server.js";
+import { run, Sandbox, signIn } from "./helpers/run-cli.js";
+
+let fake: FakeServer;
+let sandbox: Sandbox;
+beforeEach(async () => {
+  fake = await startFakeServer();
+  sandbox = new Sandbox();
+  await signIn(fake, sandbox);
+  fake.requests.length = 0;
+});
+afterEach(async () => {
+  await fake.close();
+  sandbox.cleanup();
+});
+
+const PREVIEW = "/api/eval-requests/preview";
+const REQUESTS = "/api/eval-requests";
+
+describe("run", () => {
+  it("resolves bare and qualified IDs in order and deduplicates --id and positional inputs", async () => {
+    const result = await run(["--dry-run", "run", "alpha", "text:beta", "--id", "alpha, text:alpha", "--hub", "--json"], sandbox);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      dry_run: true, preview: { can_run: true, counts: { tests: 3, jobs: 2 }, parts: [{ lane: "voice", hub: true }, { lane: "text", hub: false }] },
+    });
+    expect(fake.requests.map(({ method, path }) => [method, path])).toEqual([["GET", "/api/catalogue"], ["POST", PREVIEW]]);
+    expect(fake.lastRequest("POST", PREVIEW)?.body).toEqual({
+      revision: fake.state.catalogue.revision, keys: ["voice:alpha", "text:alpha", "text:beta"], hub: true,
+    });
+    expect(fake.state.evalRequests.size).toBe(0);
+  });
+
+  it("filters bare IDs by lane, leaves qualified keys intact and reads default group IDs from the catalogue", async () => {
+    addScenario(fake.state, "gamma", ["voice"]);
+    const selected = await run(["run", "alpha", "text:beta", "--lane", "voice", "--group", "default", "--dry-run"], sandbox);
+    expect(selected.code).toBe(0);
+    expect(selected.stdout).toContain("Preview ");
+    expect(selected.stdout).toContain("parts=3");
+    expect(selected.stdout).toContain("[voice/Example Agent/group] alpha, gamma");
+    expect(fake.lastRequest("POST", PREVIEW)?.body).toEqual({
+      revision: fake.state.catalogue.revision, keys: ["voice:alpha", "text:beta"], hub: false, group: { ids: ["alpha", "gamma"] },
+    });
+  });
+
+  describe("--group", () => {
+    const callers = (): unknown => (fake.lastRequest("POST", PREVIEW)?.body as { group?: { ids?: string[] } } | undefined)?.group?.ids;
+
+    it("sends the callers exactly as typed, across repeats and commas", async () => {
+      for (const id of ["gamma", "delta"]) {
+        addScenario(fake.state, id, ["voice"]);
+      }
+      const result = await run(["run", "--group", "alpha, gamma", "--group", "delta", "--dry-run"], sandbox);
+      expect(result.code).toBe(0);
+      expect(callers()).toEqual(["alpha", "gamma", "delta"]);
+    });
+
+    it("lets the server refuse a scenario named twice instead of quietly dropping the second", async () => {
+      for (const id of ["gamma", "delta"]) {
+        addScenario(fake.state, id, ["voice"]);
+      }
+      const three = await run(["run", "--group", "alpha,gamma,alpha", "--yes"], sandbox);
+      expect(three.code).toBe(2);
+      expect(three.stderr).toContain("a scenario is played by one caller only: alpha named twice");
+      expect(callers()).toEqual(["alpha", "gamma", "alpha"]);
+      const two = await run(["run", "--group", "alpha,alpha", "--dry-run"], sandbox);
+      expect(two.code).toBe(2);
+      expect(two.stderr).toContain("alpha named twice");
+      expect(callers()).toEqual(["alpha", "alpha"]);
+      expect(fake.state.evalRequests.size).toBe(0);
+    });
+
+    it.each([[","], [""], [" , "]])("refuses %j before contacting the server, and does not drop it beside other IDs", async (value) => {
+      for (const argv of [["run", "--group", value], ["run", "alpha", "--group", value]]) {
+        const result = await run(argv, sandbox);
+        expect(result.code).toBe(2);
+        expect(result.stderr).toContain("--group must list at least one scenario ID.");
+      }
+      expect(fake.requests).toEqual([]);
+    });
+
+    it("enforces the number of callers the catalogue offers, and that the test is offered at all", async () => {
+      const notOffered = await run(["run", "--group", "alpha,beta", "--dry-run"], sandbox);
+      expect(notOffered.code).toBe(2);
+      expect(notOffered.stderr).toContain("not offered");
+      for (const id of ["gamma", "delta", "epsilon", "zeta"]) {
+        addScenario(fake.state, id, ["voice"]);
+      }
+      const one = await run(["run", "--group", "alpha", "--dry-run"], sandbox);
+      expect(one.code).toBe(2);
+      expect(one.stderr).toContain("1 callers: from 2 to 4 callers can call at once.");
+      const five = await run(["run", "--group", "alpha,gamma,delta,epsilon,zeta", "--dry-run"], sandbox);
+      expect(five.code).toBe(2);
+      expect(five.stderr).toContain("5 callers: from 2 to 4 callers can call at once.");
+      const four = await run(["run", "--group", "alpha,gamma,delta,epsilon", "--dry-run", "--json"], sandbox);
+      expect(four.code).toBe(0);
+      expect(JSON.parse(four.stdout)).toMatchObject({ preview: { counts: { tests: 1, voice_calls: 4 } } });
+    });
+  });
+
+  it("uses a UUID idempotency key, shows an absolute link and preserves the API URL in JSON", async () => {
+    const started = await run(["run", "text:alpha"], sandbox, {
+      tty: [{ waitFor: "Launch eval request (1 part(s))? [y/N]: ", send: "yes\n" }],
+    });
+    expect(started.code).toBe(0);
+    const id = [...fake.state.evalRequests.keys()][0];
+    expect(id).toBeDefined();
+    expect(started.stdout).toContain(`${fake.url}/#/eval-request/${id ?? ""}`);
+    const first = fake.lastRequest("POST", REQUESTS);
+    expect(first?.headers["idempotency-key"]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(first?.body).toEqual({ preview_id: [...fake.state.previews.keys()][0] });
+    const json = await run(["run", "--id", "text:beta", "--yes", "--json"], sandbox);
+    expect(json.code).toBe(0);
+    expect(JSON.parse(json.stdout)).toMatchObject({
+      request: { id: expect.stringMatching(/^[0-9a-f]{32}$/), url: expect.stringMatching(/^\/#\/eval-request\//) },
+    });
+    expect(fake.lastRequest("POST", REQUESTS)?.headers["idempotency-key"]).not.toBe(first?.headers["idempotency-key"]);
+  });
+
+  it("does not launch on blocked previews, declined confirmation or invalid arguments", async () => {
+    fake.state.runBlocked = { error: "run_not_granted", message: "Starting runs is restricted." };
+    const blocked = await run(["run", "alpha", "--yes", "--dry-run", "--json"], sandbox);
+    expect(blocked.code).toBe(3);
+    expect(JSON.parse(blocked.stdout)).toMatchObject({ ok: false, can_run: false, run_blocked: { error: "run_not_granted" } });
+    fake.state.runBlocked = { error: "writer_unavailable", message: "Starting runs is unavailable." };
+    const offline = await run(["run", "alpha", "--yes"], sandbox);
+    expect(offline.code).toBe(1);
+    expect(offline.stderr).toContain("writer_unavailable");
+    fake.state.runBlocked = null;
+    expect((await run(["run", "alpha"], sandbox)).stderr).toContain("Confirmation requires --yes when stdin is not a terminal.");
+    expect((await run(["run"], sandbox)).code).toBe(2);
+    expect((await run(["run", "alpha", "--wait", "--timeout", "NaN"], sandbox)).code).toBe(2);
+    expect(fake.state.evalRequests.size).toBe(0);
+    expect(fake.lastRequest("POST", REQUESTS)).toBeUndefined();
+  });
+
+  it.each([["passed", 0], ["failed", 5], ["competing_pipelines", 5]] as const)(
+    "waits for polling to settle as %s and exits %s", async (outcome, exitCode) => {
+      fake.state.outcome = outcome;
+      const result = await run(["run", "text:alpha", "--yes", "--wait", "--poll-interval", "0.01", "--timeout", "2", "--json"], sandbox);
+      expect(result.code).toBe(exitCode);
+      const item = outcome === "competing_pipelines"
+        ? { key: "text:alpha", state: "unconfirmed", reason: "competing_pipelines", verdict: null }
+        : { key: "text:alpha", state: "done", verdict: outcome };
+      expect(JSON.parse(result.stdout)).toMatchObject({ ok: exitCode === 0, result: { items: [item] } });
+      expect([...fake.state.evalRequests.values()][0]?.polls).toBe(2);
+    },
+  );
+
+  it("prints the latest table and exits 5 when the wait times out", async () => {
+    fake.state.settleAfterPolls = 100;
+    const result = await run(["run", "text:alpha", "--yes", "--wait", "--timeout", "0.4"], sandbox);
+    expect(result.code).toBe(5);
+    expect(result.stdout).toContain("Eval Request");
+    expect(result.stdout).toContain("text:alpha");
+    expect(result.stdout).toContain("running");
+    expect(result.stderr).toContain("Timed out after 0.4s");
+    expect(fake.state.evalRequests.size).toBe(1);
+  });
+
+  it("exits 3 when the sign-in is lost while waiting, and still removes its interrupt handler", async () => {
+    let polls = 0;
+    const fetchFn: typeof fetch = (input, init) => {
+      if (init?.method === "GET" && new URL(String(input)).pathname.startsWith(REQUESTS + "/")) {
+        polls += 1;
+        fake.state.tokens.clear();
+      }
+      return fetch(input, init);
+    };
+    const original = process.listenerCount("SIGINT");
+    const result = await run(["run", "text:alpha", "--yes", "--wait", "--poll-interval", "0.01"], sandbox, { clientOptions: { fetchFn } });
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain("HTTP 401");
+    expect(polls).toBe(1);
+    expect(process.listenerCount("SIGINT")).toBe(original);
+  });
+
+  it("exits 3 when the account has no readable evaluation channel, without previewing anything", async () => {
+    fake.state.catalogue = { revision: null };
+    const result = await run(["run", "text:alpha", "--yes"], sandbox);
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain("No readable evaluation channel");
+    expect(fake.lastRequest("POST", PREVIEW)).toBeUndefined();
+  });
+
+  it.each([["preview_missing"], ["preview_expired"]])("reports %s as a conflict (4), telling the person to review the selection again", async (code) => {
+    fake.state.scripted.set(`POST ${REQUESTS}`, { status: 409, body: { error: code, message: "Review the selection again." } });
+    const result = await run(["run", "text:alpha", "--yes", "--json"], sandbox);
+    expect(result.code).toBe(4);
+    expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, error: code, exit_code: 4 });
+  });
+
+  it("handles SIGINT during a poll without cancelling the server request", async () => {
+    const fetchFn: typeof fetch = (input, init) => {
+      if (init?.method === "GET" && new URL(String(input)).pathname.startsWith(REQUESTS + "/")) {
+        process.emit("SIGINT");
+      }
+      return fetch(input, init);
+    };
+    const original = process.listenerCount("SIGINT");
+    const result = await run(["run", "text:alpha", "--yes", "--wait"], sandbox, { clientOptions: { fetchFn } });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("Interrupted while waiting for eval request");
+    expect(result.stderr).toContain("continues running");
+    expect(process.listenerCount("SIGINT")).toBe(original);
+    expect(fake.state.evalRequests.size).toBe(1);
+    expect(fake.requests.some(({ method }) => method === "DELETE")).toBe(false);
+  });
+});
+
+describe("runs and status", () => {
+  it("applies filters, shows run summaries and dispatches request IDs separately from run IDs", async () => {
+    const options = ["runs", "--lane", "text", "--status", "passed", "--search", "Alpha", "--limit", "1", "--offset", "0"];
+    const listed = await run(options, sandbox);
+    expect(listed.code).toBe(0);
+    expect(listed.stdout).toContain("RUN_ID");
+    expect(listed.stdout).toContain("run-0001");
+    expect(listed.stdout).not.toContain("run/0002");
+    expect(fake.lastRequest("GET", "/api/runs")?.query).toEqual({ lane: "text", status: "passed", q: "Alpha", limit: "1", offset: "0" });
+    expect(JSON.parse((await run([...options, "--json"], sandbox)).stdout)).toMatchObject({ runs: [{ id: "run-0001" }] });
+
+    const runView = await run(["status", "run/0002"], sandbox);
+    expect(runView.code).toBe(0);
+    expect(runView.stdout).toContain("Run run/0002");
+    expect(runView.stdout).toContain("CASE_ID");
+    expect(fake.lastRequest("GET", "/api/runs/run%2F0002")).toBeDefined();
+
+    expect((await run(["run", "text:beta", "--yes"], sandbox)).code).toBe(0);
+    const id = [...fake.state.evalRequests.keys()][0] ?? "";
+    const requestView = await run(["status", id, "--json"], sandbox);
+    expect(requestView.code).toBe(0);
+    expect(JSON.parse(requestView.stdout)).toMatchObject({ id, items: [{ key: "text:beta", state: "running" }] });
+    expect(fake.lastRequest("GET", `${REQUESTS}/${id}`)).toBeDefined();
+    const human = await run(["status", id], sandbox);
+    expect(human.stdout).toContain("Eval Request");
+    expect(human.stdout).toContain("VERDICT");
+  });
+});

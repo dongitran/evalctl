@@ -1,0 +1,394 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { afterEach, describe, expect, it } from "vitest";
+import { ApiClient, MAX_RATE_LIMIT_RETRIES, MAX_RETRY_SLEEP_MS, describeNonJson, retryDelayMs } from "../src/client.js";
+import { CliError, EXIT_AUTH, EXIT_CONFLICT, EXIT_RUNTIME, EXIT_VALIDATION, exitCodeForStatus } from "../src/errors.js";
+import { VERSION } from "../src/version.js";
+import { startFakeServer, type FakeServer } from "./helpers/fake-server.js";
+
+interface Seen {
+  method: string;
+  url: string;
+  headers: IncomingMessage["headers"];
+  body: Buffer;
+}
+
+type Responder = (req: IncomingMessage, res: ServerResponse, seen: Seen[]) => void;
+
+let servers: Server[] = [];
+let fakes: FakeServer[] = [];
+
+afterEach(async () => {
+  await Promise.all(fakes.map((fake) => fake.close()));
+  await Promise.all(servers.map((server) => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); })));
+  servers = [];
+  fakes = [];
+});
+
+async function serve(responder: Responder): Promise<{ url: string; seen: Seen[] }> {
+  const seen: Seen[] = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      seen.push({ method: req.method ?? "", url: req.url ?? "", headers: req.headers, body: Buffer.concat(chunks) });
+      responder(req, res, seen);
+    });
+  });
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, seen };
+}
+
+async function fake(): Promise<FakeServer> {
+  const server = await startFakeServer();
+  fakes.push(server);
+  return server;
+}
+
+const json = (res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void => {
+  const text = JSON.stringify(body);
+  res.writeHead(status, { "content-type": "application/json", ...headers });
+  res.end(text);
+};
+
+async function failure(promise: Promise<unknown>): Promise<CliError> {
+  try {
+    await promise;
+  } catch (err) {
+    expect(err).toBeInstanceOf(CliError);
+    return err as CliError;
+  }
+  throw new Error("expected the request to fail");
+}
+
+describe("exitCodeForStatus", () => {
+  it.each([
+    [401, EXIT_AUTH],
+    [403, EXIT_AUTH],
+    [409, EXIT_CONFLICT],
+    [428, EXIT_CONFLICT],
+    [400, EXIT_VALIDATION],
+    [422, EXIT_VALIDATION],
+    [404, EXIT_RUNTIME],
+    [429, EXIT_RUNTIME],
+    [500, EXIT_RUNTIME],
+    [503, EXIT_RUNTIME],
+  ])("maps HTTP %i to exit code %i", (status, code) => {
+    expect(exitCodeForStatus(status)).toBe(code);
+  });
+});
+
+describe("request headers", () => {
+  it("identifies itself and never sends browser origin headers or a branded version header", async () => {
+    const { url, seen } = await serve((_req, res) => json(res, 200, { ok: true }));
+    const client = new ApiClient(url, "tok_example123");
+    const { status, body } = await client.request("GET", "/api/me");
+    expect(status).toBe(200);
+    expect(body).toEqual({ ok: true });
+
+    const headers = seen[0]?.headers ?? {};
+    expect(headers["accept"]).toBe("application/json");
+    expect(headers["authorization"]).toBe("Bearer tok_example123");
+    expect(headers["user-agent"]).toBe(`evalctl/${VERSION} (node/${process.versions.node}; ${process.platform})`);
+    expect(headers).not.toHaveProperty("origin");
+    expect(headers).not.toHaveProperty("sec-fetch-site");
+    expect(Object.keys(headers).filter((name) => /^x-.*min-version$/i.test(name))).toEqual([]);
+    expect(headers).not.toHaveProperty("content-type");
+    expect(headers).not.toHaveProperty("content-length");
+  });
+
+  it("does not send the token when authentication is not wanted", async () => {
+    const { url, seen } = await serve((_req, res) => json(res, 200, { status: "ok" }));
+    await new ApiClient(url, "tok_example123").request("GET", "/healthz", { requireAuth: false });
+    expect(seen[0]?.headers).not.toHaveProperty("authorization");
+  });
+
+  it("refuses to run without a token when one is required", async () => {
+    const { url, seen } = await serve((_req, res) => json(res, 200, {}));
+    const err = await failure(new ApiClient(url, null).request("GET", "/api/me"));
+    expect(err.exitCode).toBe(EXIT_AUTH);
+    expect(err.payload).toMatchObject({ error: "not_logged_in" });
+    expect(seen).toHaveLength(0);
+  });
+
+  it("refuses a caller that tries to add a browser origin header", async () => {
+    const { url } = await serve((_req, res) => json(res, 200, {}));
+    const client = new ApiClient(url, "tok_example123");
+    await expect(client.request("GET", "/api/me", { headers: { Origin: "https://eval.example.com" } })).rejects.toThrow(/never sends/);
+    await expect(client.request("GET", "/api/me", { headers: { "Sec-Fetch-Site": "same-origin" } })).rejects.toThrow(/never sends/);
+  });
+
+  it("passes caller headers such as If-Match through", async () => {
+    const { url, seen } = await serve((_req, res) => json(res, 200, {}));
+    await new ApiClient(url, "tok_example123").request("PUT", "/x", { jsonBody: {}, headers: { "If-Match": '"alpha-r1"' } });
+    expect(seen[0]?.headers["if-match"]).toBe('"alpha-r1"');
+  });
+
+  it("is accepted by a server that enforces the real wire rules", async () => {
+    const server = await fake();
+    const client = new ApiClient(server.url, null);
+    const { status } = await client.request("GET", "/healthz", { requireAuth: false });
+    expect(status).toBe(200);
+    const login = await client.request("POST", "/api/tokens", {
+      requireAuth: false,
+      jsonBody: { email: "qa@example.com", password: "correct-horse-battery" },
+    });
+    expect(login.status).toBe(201);
+    expect(server.requests.every((request) => request.headers.origin === undefined && request.headers["sec-fetch-site"] === undefined)).toBe(true);
+  });
+});
+
+describe("request bodies", () => {
+  it("serializes once and sends exact UTF-8 bytes with a matching Content-Length", async () => {
+    const { url, seen } = await serve((_req, res) => json(res, 200, {}));
+    const payload = { text: "café € \u{1F600}", n: 1 };
+    await new ApiClient(url, "tok_example123").request("POST", "/api/scenarios/validate", { jsonBody: payload });
+    const request = seen[0];
+    expect(request?.headers["content-type"]).toBe("application/json");
+    expect(request?.headers["transfer-encoding"]).toBeUndefined();
+    expect(request?.headers["content-length"]).toBe(String(Buffer.byteLength(JSON.stringify(payload), "utf8")));
+    expect(Number(request?.headers["content-length"])).toBeGreaterThan(JSON.stringify(payload).length);
+    expect(JSON.parse(request?.body.toString("utf8") ?? "")).toEqual(payload);
+  });
+
+  it("sends an empty JSON object as a real body", async () => {
+    const { url, seen } = await serve((_req, res) => json(res, 200, {}));
+    await new ApiClient(url, "tok_example123").request("POST", "/api/tokens/revoke-all", { jsonBody: {} });
+    expect(seen[0]?.body.toString()).toBe("{}");
+    expect(seen[0]?.headers["content-length"]).toBe("2");
+  });
+
+  it("builds the query string and skips empty values", async () => {
+    const { url, seen } = await serve((_req, res) => json(res, 200, {}));
+    await new ApiClient(url, "tok_example123").request("GET", "/api/scenarios", {
+      query: { origin: "git", tag: undefined, q: "", status: null, limit: 5, search: "a b&c" },
+    });
+    expect(seen[0]?.url).toBe("/api/scenarios?origin=git&limit=5&search=a+b%26c");
+  });
+
+  it("keeps a base path in the server URL", async () => {
+    const { url, seen } = await serve((_req, res) => json(res, 200, {}));
+    await new ApiClient(`${url}/base/`, "tok_example123").request("GET", "/api/me");
+    expect(seen[0]?.url).toBe("/base/api/me");
+  });
+});
+
+describe("redirects", () => {
+  it("never follows a redirect, so the token cannot travel on", async () => {
+    const target = await serve((_req, res) => json(res, 200, { reached: true }));
+    const origin = await serve((_req, res) => {
+      res.writeHead(302, { location: `${target.url}/stolen` });
+      res.end();
+    });
+    const err = await failure(new ApiClient(origin.url, "tok_example123").request("GET", "/api/me"));
+    expect(err.exitCode).toBe(EXIT_RUNTIME);
+    expect(err.message).toMatch(/redirect/i);
+    expect(err.payload).toMatchObject({ error: "redirect_refused" });
+    expect(target.seen).toHaveLength(0);
+  });
+});
+
+describe("rate limits", () => {
+  it("retries a 429 with a short numeric Retry-After, at most twice", async () => {
+    const seconds = String(MAX_RETRY_SLEEP_MS / 1000);
+    const { url, seen } = await serve((_req, res) => json(res, 429, { error: "too_many_attempts", message: "slow down" }, { "retry-after": seconds }));
+    const waits: number[] = [];
+    const client = new ApiClient(url, "tok_example123", { sleepFn: (ms) => { waits.push(ms); return Promise.resolve(); } });
+    const err = await failure(client.request("GET", "/api/me"));
+    expect(seen).toHaveLength(1 + MAX_RATE_LIMIT_RETRIES);
+    expect(waits).toEqual([MAX_RETRY_SLEEP_MS, MAX_RETRY_SLEEP_MS]);
+    expect(err.exitCode).toBe(EXIT_RUNTIME);
+    expect(err.message).toContain("HTTP 429 (too_many_attempts): slow down");
+  });
+
+  it.each(["6", "60", "99"])("fails at once on a 429 that asks for %s seconds, and says how long to wait", async (seconds) => {
+    const { url, seen } = await serve((_req, res) => json(res, 429, { error: "too_many_attempts", message: "slow down" }, { "retry-after": seconds }));
+    const waits: number[] = [];
+    const client = new ApiClient(url, "tok_example123", { sleepFn: (ms) => { waits.push(ms); return Promise.resolve(); } });
+    const err = await failure(client.request("GET", "/api/me"));
+    expect(seen).toHaveLength(1);
+    expect(waits).toEqual([]);
+    expect(err.exitCode).toBe(EXIT_RUNTIME);
+    expect(err.message).toBe(`HTTP 429 (too_many_attempts): slow down Try again in ${seconds} s.`);
+  });
+
+  it("succeeds when a retry gets through, and resends the same body", async () => {
+    let calls = 0;
+    const { url, seen } = await serve((_req, res) => {
+      calls += 1;
+      if (calls === 1) {
+        json(res, 429, { error: "too_many_attempts" }, { "retry-after": "0" });
+      } else {
+        json(res, 200, { ok: true });
+      }
+    });
+    const waits: number[] = [];
+    const client = new ApiClient(url, "tok_example123", { sleepFn: (ms) => { waits.push(ms); return Promise.resolve(); } });
+    const { status } = await client.request("POST", "/api/tokens", { jsonBody: { a: "é" }, requireAuth: false });
+    expect(status).toBe(200);
+    expect(waits).toEqual([0]);
+    expect(seen).toHaveLength(2);
+    expect(seen[1]?.body.equals(seen[0]?.body ?? Buffer.alloc(1))).toBe(true);
+  });
+
+  it("never retries a 429 without Retry-After (a token or quota limit would not clear)", async () => {
+    const { url, seen } = await serve((_req, res) => json(res, 429, { error: "token_limit_reached", message: "limit" }));
+    const waits: number[] = [];
+    const client = new ApiClient(url, "tok_example123", { sleepFn: (ms) => { waits.push(ms); return Promise.resolve(); } });
+    const err = await failure(client.request("POST", "/api/tokens", { jsonBody: {}, requireAuth: false }));
+    expect(seen).toHaveLength(1);
+    expect(waits).toEqual([]);
+    expect(err.message).toContain("token_limit_reached");
+  });
+
+  it.each(["Wed, 21 Oct 2026 07:28:00 GMT", "soon", "-3", ""])("does not retry on a non-numeric Retry-After (%j)", async (value) => {
+    const { url, seen } = await serve((_req, res) => json(res, 429, { error: "x" }, { "retry-after": value }));
+    const client = new ApiClient(url, "tok_example123", { sleepFn: () => Promise.resolve() });
+    await failure(client.request("GET", "/api/me"));
+    expect(seen).toHaveLength(1);
+  });
+
+  it("parses Retry-After values", () => {
+    expect(retryDelayMs("0")).toBe(0);
+    expect(retryDelayMs("2")).toBe(2000);
+    expect(retryDelayMs(" 1.5 ")).toBe(1500);
+    expect(retryDelayMs(String(MAX_RETRY_SLEEP_MS / 1000))).toBe(MAX_RETRY_SLEEP_MS);
+    expect(retryDelayMs("5.1")).toBeNull();
+    expect(retryDelayMs("60")).toBeNull();
+    expect(retryDelayMs(undefined)).toBeNull();
+    expect(retryDelayMs("Mon, 01 Jan 2026 00:00:00 GMT")).toBeNull();
+  });
+
+  it("only treats 429 specially", async () => {
+    const { url, seen } = await serve((_req, res) => json(res, 503, { error: "unavailable" }, { "retry-after": "1" }));
+    await failure(new ApiClient(url, "tok_example123", { sleepFn: () => Promise.resolve() }).request("GET", "/api/me"));
+    expect(seen).toHaveLength(1);
+  });
+});
+
+describe("response handling", () => {
+  it("caps the size of a streamed response", async () => {
+    const { url } = await serve((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.write('{"data":"');
+      res.write("x".repeat(400));
+      res.end('"}');
+    });
+    const err = await failure(new ApiClient(url, "tok_example123", { maxResponseBytes: 200 }).request("GET", "/api/me"));
+    expect(err.exitCode).toBe(EXIT_RUNTIME);
+    expect(err.message).toContain("exceeded 200 bytes");
+  });
+
+  it("rejects a declared length over the cap before reading the body", async () => {
+    const { url } = await serve((_req, res) => json(res, 200, { data: "y".repeat(500) }));
+    const err = await failure(new ApiClient(url, "tok_example123", { maxResponseBytes: 100 }).request("GET", "/api/me"));
+    expect(err.message).toContain("exceeded 100 bytes");
+  });
+
+  it("accepts a response that is exactly at the cap", async () => {
+    const body = JSON.stringify({ a: 1 });
+    const { url } = await serve((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(body);
+    });
+    const { body: parsed } = await new ApiClient(url, "tok_example123", { maxResponseBytes: Buffer.byteLength(body) }).request("GET", "/x");
+    expect(parsed).toEqual({ a: 1 });
+  });
+
+  it("answers an empty 2xx body with an empty object", async () => {
+    const { url } = await serve((_req, res) => {
+      res.writeHead(204);
+      res.end();
+    });
+    expect((await new ApiClient(url, "tok_example123").request("DELETE", "/x")).body).toEqual({});
+  });
+
+  it("reduces an HTML error page to one short diagnostic line", async () => {
+    const page = `<!DOCTYPE html><html><head><title>502 Bad Gateway</title><style>body{color:red}</style></head>
+      <body><h1>Bad Gateway</h1><script>alert("noise")</script>${"<p>filler</p>".repeat(200)}</body></html>`;
+    const { url } = await serve((_req, res) => {
+      res.writeHead(502, { "content-type": "text/html" });
+      res.end(page);
+    });
+    const err = await failure(new ApiClient(url, "tok_example123").request("GET", "/api/me"));
+    expect(err.exitCode).toBe(EXIT_RUNTIME);
+    expect(err.message).toContain("HTTP 502");
+    expect(err.message).toContain("502 Bad Gateway");
+    expect(err.message).not.toMatch(/[<>]|alert|filler/);
+    expect(err.message.length).toBeLessThan(300);
+    expect(err.payload).toMatchObject({ error: "http_502" });
+  });
+
+  it("reports an HTML page that arrives with a success status", async () => {
+    const { url } = await serve((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<html><head><title>Sign in</title></head><body>please log in</body></html>");
+    });
+    const err = await failure(new ApiClient(url, "tok_example123").request("GET", "/api/me"));
+    expect(err.message).toContain("Expected a JSON object");
+    expect(err.message).toContain("Sign in");
+    expect(err.message).not.toContain("<html");
+  });
+
+  it("reports a non-object JSON success body", async () => {
+    const { url } = await serve((_req, res) => json(res, 200, [1, 2, 3]));
+    expect((await failure(new ApiClient(url, "tok_example123").request("GET", "/x"))).message).toContain("Expected a JSON object");
+  });
+
+  it("describes plain-text bodies and strips markup and entities", () => {
+    expect(describeNonJson("upstream connect error", "text/plain")).toBe('a text/plain body: "upstream connect error"');
+    expect(describeNonJson("", "")).toBe("a non-JSON body");
+    expect(describeNonJson("<html><body><b>Fish &amp; chips</b></body></html>", "text/html")).toBe('an HTML page: "Fish & chips"');
+    expect(describeNonJson("a".repeat(500), "text/plain").length).toBeLessThan(200);
+  });
+
+  it("strips control characters from server-provided messages", async () => {
+    const { url } = await serve((_req, res) => json(res, 500, { error: "boom\u001b[31m", message: "line one\nline two\u001b]0;pwned\u0007" }));
+    const err = await failure(new ApiClient(url, "tok_example123").request("GET", "/x"));
+    // eslint-disable-next-line no-control-regex -- matching control characters is the whole point
+    expect(err.message).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+    expect(err.message).toContain("line one line two");
+  });
+
+  it("returns allowed non-2xx statuses to the caller", async () => {
+    const { url } = await serve((_req, res) => json(res, 404, { error: "not_found", message: "nope" }));
+    const { status, body } = await new ApiClient(url, "tok_example123").request("GET", "/x", { allowStatuses: [404, 503] });
+    expect(status).toBe(404);
+    expect(body).toMatchObject({ error: "not_found" });
+  });
+
+  it.each([
+    [401, EXIT_AUTH, "HTTP 401"],
+    [403, EXIT_AUTH, "HTTP 403"],
+    [409, EXIT_CONFLICT, "Conflict HTTP 409"],
+    [428, EXIT_CONFLICT, "Conflict HTTP 428"],
+    [422, EXIT_VALIDATION, "HTTP 422"],
+    [400, EXIT_VALIDATION, "HTTP 400"],
+    [500, EXIT_RUNTIME, "HTTP 500"],
+  ])("maps a %i response to exit code %i", async (status, code, prefix) => {
+    const { url } = await serve((_req, res) => json(res, status, { error: "reason", message: "details", extra: [1] }));
+    const err = await failure(new ApiClient(url, "tok_example123").request("GET", "/x"));
+    expect(err.exitCode).toBe(code);
+    expect(err.message).toBe(`${prefix} (reason): details`);
+    expect(err.payload).toMatchObject({ error: "reason", extra: [1] });
+  });
+});
+
+describe("transport failures", () => {
+  it("times out", async () => {
+    const { url } = await serve(() => undefined);
+    const err = await failure(new ApiClient(url, "tok_example123", { timeoutMs: 80 }).request("GET", "/x"));
+    expect(err.exitCode).toBe(EXIT_RUNTIME);
+    expect(err.message).toContain("timed out after 80 ms");
+  });
+
+  it("reports a refused connection with its code", async () => {
+    const { url } = await serve((_req, res) => json(res, 200, {}));
+    const closed = url;
+    await Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
+    const err = await failure(new ApiClient(closed, "tok_example123").request("GET", "/x"));
+    expect(err.exitCode).toBe(EXIT_RUNTIME);
+    expect(err.message).toMatch(/failed: ECONNREFUSED/);
+  });
+});

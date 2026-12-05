@@ -1,0 +1,150 @@
+# evalctl
+
+A command-line client for authoring evaluation scenarios, managing screen captures, and running evaluations against a compatible server. It uses Node.js built-ins with zero runtime dependencies. Sign in directly with your email and password and work through the server's REST API without opening a browser.
+
+## Requirements
+
+- Node.js 22 or newer
+- An evaluation server and an account with access to it
+
+## Quickstart
+
+Run on demand with `npx evalctl`, or install the command globally.
+
+```sh
+npm i -g evalctl
+evalctl login --server https://eval.example.com --email qa@example.com
+evalctl list
+evalctl run alpha --lane text --dry-run
+```
+
+The login command prompts for the password and saves the resulting API token. For scripts, pass `--password-stdin` and provide the password on standard input.
+
+```sh
+evalctl new beta --twin "Example Agent" --title "Acme Docs"
+evalctl validate beta.yaml
+evalctl push beta.yaml --create
+evalctl pull beta
+evalctl run text:beta --yes --wait
+```
+
+## Command reference
+
+Run `evalctl <command> --help` for the full option list.
+
+### Authentication and server information
+
+| Command | What it does |
+| --- | --- |
+| `login [--email EMAIL] [--password-stdin]` | Create and save an API token. The scope defaults to `read_write`; pass `--scope read` for read-only access. Set a label and expiry with `--label`, `--ttl-hours` or `--ttl-s`, and `--idle-s`. |
+| `logout` | Revoke the current token and clear the saved login. |
+| `whoami` | Show the active identity, scope, and permissions. |
+| `doctor` | Check Node.js, config file permissions, server health, and authentication. |
+| `twins` | List server-provided twins, families, lanes, and voices. |
+| `tokens list` | List the account's active tokens. |
+| `tokens revoke <token-id>` | Revoke one token by ID. |
+| `tokens revoke-all [--yes]` | Revoke all tokens for the account. |
+
+### Scenarios and revisions
+
+| Command | What it does |
+| --- | --- |
+| `list [--origin ORIGIN] [--status STATUS] [-q TEXT]` | List scenarios. Use `--twin`, `--family`, and `--tag` for additional filters. |
+| `show <id> [--yaml]` | Show scenario details and canonical YAML. Use `--yaml` for YAML alone. |
+| `new <id> [--template NAME] [--twin TWIN]` | Create local YAML using a template and default twin from the server. Use `--title` to set the title and `--out` to set the output path. Add `--force` to overwrite an existing file. |
+| `pull <id> [--dir DIR] [--out PATH]` | Download YAML and its referenced captures. Save the revision in local state for later updates. |
+| `validate <file> [--id ID] [--ack CODE]` | Check YAML and see any warnings that require acknowledgement before saving. |
+| `push <file> [--id ID] [--create] [--if-match ETAG]` | Save YAML and record the server's revision. Use `--create` for a new scenario. |
+| `fork <git-id> <new-id> [--file PATH]` | Create an editable copy of a Git-managed scenario. Use `--file` for override YAML and `--no-pull` to skip downloading the copy. |
+| `history <id>` | List server-side revisions and their change summaries. |
+| `diff <id> [--from REV] [--to REV] [--local FILE]` | Compare two server revisions or compare local YAML with the server. With `--local`, pass at most one of `--from` and `--to` (the other side is the file) to pick the server revision: `current` or a positive whole number, default `current`. |
+| `rollback <id> <rev> [--yes]` | Add a revision from a previous snapshot. |
+| `archive <id> [--yes]` | Archive a scenario. |
+| `restore <id> [--yes]` | Restore an archived scenario. |
+| `export [--origin ORIGIN] [--status STATUS] [--ids IDS] [-o PATH]` | Export canonical YAML to standard output (`-o -`) or a file. The defaults are `--origin server` and `--status active`. |
+
+Origin filters accept `git`, `server`, and `all`. Scenario status filters accept `active`, `archived`, and `all`. Relative `--out` paths for `pull` and `fork` resolve inside `--dir` (default: the current directory). Captures go in the `screens/` directory beside the YAML. The words `all`, `concurrent`, `meta`, `export` and `validate` are reserved and cannot be scenario IDs.
+
+`push` refuses to overwrite a scenario that the server manages from Git unless you pass `--if-match` explicitly; use `fork` to get an editable copy. `validate` judges a file against the scenario named by `--id` or recorded for that file name by `pull` on the same server, never against an `id:` typed inside the file.
+
+Use `--ack CODE` with `validate`, `push`, `fork`, `rollback`, and `restore`. Repeat it or pass a comma-separated list. The `--summary` option records a change summary on server revisions. Edits use an explicit `--if-match` ETag or the one stored by `pull` or a previous successful `push`. Pull after a rollback or restore to sync local YAML with the server.
+
+### Screens
+
+| Command | What it does |
+| --- | --- |
+| `screen list` | List captures with their sizes, checksums, and active scenario references. |
+| `screen show <name>` | Show one capture and its text. |
+| `screen upload [--name NAME] <file>` | Upload a UTF-8 `.txt` capture or replace its contents. |
+| `screen delete [--yes] <name>` | Delete an unused server capture. |
+
+### Evaluation runs
+
+| Command | What it does |
+| --- | --- |
+| `run [<id\|key>...] [--lane LANE] [--group IDS] [--wait]` | Preview and launch an evaluation. Add selections with `--id`, run several scenarios at once as one test with `--group ID,ID` (repeatable; `--group default` uses the server's default group; an empty list is an error and a duplicate is sent as typed, for the server to refuse), or enable supported screen sharing with `--hub`. |
+| `runs [--lane LANE] [--status STATUS] [-q TEXT]` | List runs. `--lane` accepts `voice`, `text` and `all`; `--status` accepts `passed`, `failed`, `incomplete` and `all`. Page through results with `--limit` (default 20) and `--offset`. |
+| `status <request-id\|run-id>` | Inspect an evaluation request or an individual run and its cases. |
+
+Bare scenario IDs expand to the available lanes. Use `--lane` or a key such as `text:alpha` to pick one. Use `--yes` to confirm launch in scripts: without a terminal, a command that needs confirmation exits with code 1 and tells you to pass `--yes`. With `--wait`, set seconds using `--poll-interval` (default 5) and `--timeout` (default 7200). Ctrl+C ends the wait while the server continues the request.
+
+### Global options
+
+Global options work before or after a command or subcommand.
+
+| Option | Meaning |
+| --- | --- |
+| `--server URL` | Set the server base URL. |
+| `--config PATH` | Use a specific configuration file. |
+| `--json` | Write JSON to standard output. Prompts and human diagnostics go to standard error. |
+| `--dry-run` | Preview changes. Scenario validation and run previews still contact the server. |
+| `-V`, `--version` | Print the CLI version. |
+| `-h`, `--help` | Show help; `evalctl help [command]` shows the same. |
+
+## Configuration and security
+
+By default, configuration lives at `$XDG_CONFIG_HOME/evalctl/config.json` or `~/.config/evalctl/config.json`. On Windows it uses `%APPDATA%\evalctl\config.json`. Config and state files are written atomically with mode `0600` on POSIX. Keep `.evalctl-state.json` in your project's `.gitignore`.
+
+The client sends saved tokens only to the server origin that issued them and refuses HTTP redirects. Login warns when you use plain HTTP outside loopback because credentials would cross the network in cleartext. Output files are checked for symbolic links, and the config file and its folder must not be links. A token you set yourself in `EVALCTL_TOKEN` is sent to whichever server the command contacts, so set it only for a server you trust. Prefer `--scope read` for tokens used by automation that only reads. See [SECURITY.md](SECURITY.md) for vulnerability reporting.
+
+### Environment variables
+
+| Variable | Precedence |
+| --- | --- |
+| `EVALCTL_SERVER` | Used after `--server` and before the server saved at login. |
+| `EVALCTL_TOKEN` | Used before any saved token, for whichever server is contacted. Set it for the server you intend to contact. |
+| `EVALCTL_CONFIG` | Used after `--config` and before the default configuration path. |
+| `EVALCTL_DEBUG` | When set, an unexpected internal error also prints its stack trace to standard error. |
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success |
+| 1 | Runtime or server failure, declined confirmation, or interrupted wait |
+| 2 | Invalid arguments, input, or scenario validation |
+| 3 | Authentication or authorization failure |
+| 4 | Revision conflict, missing ETag, or another resource conflict |
+| 5 | Evaluation failed or the wait timed out |
+
+Server responses map to these codes by HTTP status: 401 and 403 give 3; 409 and 428 give 4; 400 and 422 give 2; every other failure, including 429 and 5xx, gives 1. A `429` with a short `Retry-After` is retried a few times first; a longer wait is reported at once with the number of seconds. A missing server address counts as an authentication problem (3), because nothing can be signed in without one. Under `--json`, a failure is a JSON document with `ok: false`, the server's `error` code, a `message`, and the `exit_code`.
+
+## Development
+
+```sh
+npm ci
+npm run build
+npm run typecheck
+npm run lint
+npm test
+npm run test:ci
+npm run verify:package
+npm run neutrality -- --structural-only
+npm run neutrality -- --structural-only --tarball
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution and neutrality checks.
+
+## License
+
+[MIT](LICENSE).

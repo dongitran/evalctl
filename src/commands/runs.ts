@@ -1,0 +1,330 @@
+import { randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+import type { ApiClient } from "../client.js";
+import type { CommandContext, CommandSpec } from "../context.js";
+import { CliError, EXIT_AUTH, EXIT_OK, EXIT_RUN_FAILED, EXIT_RUNTIME, EXIT_VALIDATION } from "../errors.js";
+import { displayText, emitJson, errOut, formatTable, out, resolveDisplayUrl } from "../output.js";
+import { evalRequestSettled } from "../state.js";
+import { asArray, asObject, isObject, nonEmptyString, oneLine, splitCsvList, stringList, type JsonObject } from "../util.js";
+import { confirmAction, yes } from "./common.js";
+
+const REQUESTS = "/api/eval-requests";
+const RUNS = "/api/runs";
+const REQUEST_ID = /^[0-9a-f]{32}$/;
+const MAX_TIMER_MS = 2_147_483_647;
+
+function resolveRunKeys(catalogue: JsonObject, ids: readonly string[], lane: string | undefined): string[] {
+  const variants = asArray(catalogue["variants"]).filter(isObject);
+  const keys = new Set(variants.map((variant) => variant["key"]));
+  const resolved = new Set<string>();
+  for (const id of ids) {
+    if (keys.has(id)) {
+      resolved.add(id);
+      continue;
+    }
+    const matches = variants.filter((variant) => variant["id"] === id);
+    const matchingKeys = stringList(matches.filter((variant) => lane === undefined || variant["lane"] === lane)
+      .map((variant) => variant["key"]));
+    if (matchingKeys.length === 0) {
+      resolved.add(lane !== undefined && matches.length > 0 ? `${lane}:${id}` : id);
+    } else {
+      for (const key of matchingKeys) {
+        resolved.add(key);
+      }
+    }
+  }
+  return [...resolved];
+}
+
+function printPreview(preview: JsonObject): void {
+  const place = asObject(preview["place"]);
+  const counts = asObject(preview["counts"]);
+  const parts = asArray(preview["parts"]).filter(isObject);
+  const estimates = parts.map((part) => part["estimated_s"]).filter((value): value is number => typeof value === "number");
+  const estimated = estimates.length > 0 && estimates.length === parts.length
+    ? `${Math.round(estimates.reduce((total, seconds) => total + seconds, 0))}s`
+    : counts["sparse"] ? "unknown (sparse)" : "unknown";
+  out(`Preview ${displayText(preview["preview_id"])} at ${displayText(place["community"])} / #${displayText(place["channel"])} ` +
+    `(rev ${displayText(preview["revision"]).slice(0, 8)})`);
+  out(`Counts  tests=${displayText(counts["tests"] ?? asArray(preview["items"]).length)}, ` +
+    `voice_calls=${displayText(counts["voice_calls"] ?? 0)}, written=${displayText(counts["written"] ?? 0)}, ` +
+    `parts=${displayText(counts["jobs"] ?? parts.length)}, estimated=${estimated}`);
+  for (const part of parts) {
+    const seconds = part["estimated_s"];
+    const est = typeof seconds === "number" ? `${seconds}s` : "unknown";
+    out(`  part [${displayText(part["lane"])}/${displayText(part["twin"])}/${displayText(part["mode"])}] ` +
+      `${displayText(stringList(part["ids"]).join(", "))} (hub=${displayText(part["hub"])}, est=${est})`);
+  }
+}
+
+function printRequestView(view: JsonObject): void {
+  out(`Eval Request ${displayText(view["id"])} (rev ${displayText(view["revision"]).slice(0, 8)})`);
+  const items = asArray(view["items"]).filter(isObject);
+  if (items.length > 0) {
+    out(formatTable(["KEY", "STATE", "VERDICT", "CI", "REASON", "RUN"], items.map((item) => [
+      item["key"], item["state"], item["verdict"], item["ci"], item["reason"], asObject(item["report"])["run"],
+    ])));
+  } else {
+    const parts = asArray(view["parts"]).filter(isObject);
+    if (parts.length > 0) {
+      out(formatTable(["LANE", "MODE", "STATE", "DETAIL"], parts.map((part) => [
+        part["lane"], part["mode"], part["state"], part["detail"],
+      ])));
+    }
+  }
+}
+
+function secondsOption(ctx: CommandContext, name: string, fallback: number): number {
+  const value = ctx.opt(name);
+  if (value === undefined) {
+    return fallback;
+  }
+  const seconds = Number(value);
+  if (value.trim() === "" || !Number.isFinite(seconds) || !Number.isFinite(seconds * 1000)) {
+    throw new CliError(`--${name} must be a number of seconds.`, { exitCode: EXIT_VALIDATION });
+  }
+  return Math.max(0.01, seconds);
+}
+
+function integerOption(ctx: CommandContext, name: string, fallback?: number): number | undefined {
+  const value = ctx.opt(name);
+  if (value === undefined) {
+    return fallback;
+  }
+  const integer = Number(value);
+  if (!/^[+-]?\d+$/.test(value) || !Number.isSafeInteger(integer)) {
+    throw new CliError(`--${name} must be an integer.`, { exitCode: EXIT_VALIDATION });
+  }
+  return integer;
+}
+
+async function waitForRequest(
+  ctx: CommandContext, client: ApiClient, id: string, url: string, preview: JsonObject, request: JsonObject,
+  interval: number, timeout: number,
+): Promise<number> {
+  const abort = new AbortController();
+  const interrupt = (): void => abort.abort();
+  const deadline = performance.now() + timeout * 1000;
+  let result: JsonObject | null = null;
+  process.on("SIGINT", interrupt);
+  try {
+    for (;;) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0 || abort.signal.aborted) {
+        break;
+      }
+      const pollDeadline = AbortSignal.timeout(Math.min(Math.ceil(remaining), MAX_TIMER_MS));
+      const signal = AbortSignal.any([abort.signal, pollDeadline]);
+      try {
+        const { body } = await client.request("GET", `${REQUESTS}/${id}`, { signal });
+        result = body;
+      } catch (err) {
+        if (pollDeadline.aborted && remaining <= MAX_TIMER_MS) {
+          break;
+        }
+        if (pollDeadline.aborted && !abort.signal.aborted) {
+          continue;
+        }
+        throw err;
+      }
+      if (abort.signal.aborted) {
+        break;
+      }
+      const { settled, allPassed } = evalRequestSettled(result);
+      if (settled) {
+        if (ctx.global.json) {
+          emitJson({ ok: allPassed, preview, request, result });
+        } else {
+          printRequestView(result);
+        }
+        return allPassed ? EXIT_OK : EXIT_RUN_FAILED;
+      }
+      const delay = Math.min(interval * 1000, deadline - performance.now(), MAX_TIMER_MS);
+      if (delay > 0) {
+        await sleep(delay, undefined, { signal: abort.signal });
+      }
+    }
+  } catch (err) {
+    if (!abort.signal.aborted) {
+      throw err;
+    }
+  } finally {
+    process.removeListener("SIGINT", interrupt);
+  }
+  if (abort.signal.aborted) {
+    const message = `Interrupted while waiting for eval request ${id}${url}. The request continues running on the server.`;
+    if (ctx.global.json) {
+      emitJson({ ok: false, interrupted: true, message, preview, request, result });
+    } else {
+      errOut(message);
+    }
+    return EXIT_RUNTIME;
+  }
+  if (ctx.global.json) {
+    emitJson({ ok: false, timed_out: true, preview, request, result });
+  } else {
+    printRequestView(result ?? { id, revision: preview["revision"], items: preview["items"], parts: preview["parts"] });
+    errOut(`Timed out after ${timeout}s waiting for eval request ${id}.`);
+  }
+  return EXIT_RUN_FAILED;
+}
+
+async function run(ctx: CommandContext): Promise<number> {
+  const ids = splitCsvList([...ctx.positionals, ...ctx.optList("id")]);
+  // Not de-duplicated: a caller named twice must reach the server as it was typed, so it is refused there as well as here.
+  const groupFlags = ctx.optList("group");
+  const group = groupFlags.flatMap((raw) => raw.split(",").map((part) => part.trim()).filter((part) => part !== ""));
+  if (groupFlags.length > 0 && group.length === 0) {
+    throw new CliError("--group must list at least one scenario ID.", { exitCode: EXIT_VALIDATION });
+  }
+  if (ids.length === 0 && group.length === 0) {
+    throw new CliError("Specify at least one scenario ID, variant key or --group.", { exitCode: EXIT_VALIDATION });
+  }
+  const interval = secondsOption(ctx, "poll-interval", 5);
+  const timeout = secondsOption(ctx, "timeout", 7200);
+  const client = ctx.client();
+  // A preview must carry the current catalogue revision even when every key is already qualified.
+  const { body: catalogue } = await client.request("GET", "/api/catalogue");
+  const revision = nonEmptyString(catalogue["revision"]);
+  if (revision === undefined) {
+    throw new CliError("No readable evaluation channel in scope for this account.", { exitCode: EXIT_AUTH });
+  }
+  const keys = ids.some((id) => !id.includes(":")) ? resolveRunKeys(catalogue, ids, ctx.opt("lane")) : ids;
+  const groupIds = group.length === 1 && group[0] === "default" ? stringList(asObject(catalogue["group"])["defaults"]) : group;
+  const { body: preview } = await client.request("POST", `${REQUESTS}/preview`, {
+    jsonBody: {
+      revision, hub: ctx.flag("hub"), ...(keys.length > 0 ? { keys } : {}), ...(group.length > 0 ? { group: { ids: groupIds } } : {}),
+    },
+  });
+  if (!ctx.global.json) {
+    printPreview(preview);
+  }
+  if (preview["can_run"] !== true) {
+    const blocked = preview["run_blocked"];
+    const code = nonEmptyString(asObject(blocked)["error"]) ?? "run_blocked";
+    const reason = nonEmptyString(asObject(blocked)["message"]) ?? nonEmptyString(blocked) ?? "This account cannot start runs.";
+    if (ctx.global.json) {
+      emitJson({ ok: false, can_run: false, run_blocked: blocked ?? null, preview });
+    } else {
+      errOut(`Run blocked (${oneLine(code)}): ${oneLine(reason)}`);
+    }
+    return code === "writer_unavailable" || code === "bundle_dispatch_not_configured" ? EXIT_RUNTIME : EXIT_AUTH;
+  }
+  if (ctx.global.dryRun) {
+    if (ctx.global.json) {
+      emitJson({ ok: true, dry_run: true, can_run: true, preview });
+    } else {
+      out("Dry run: preview succeeded.");
+    }
+    return EXIT_OK;
+  }
+
+  const previewId = nonEmptyString(preview["preview_id"]);
+  if (previewId === undefined) {
+    throw new CliError("The server response is missing the evaluation preview ID.");
+  }
+  await confirmAction(ctx, `Launch eval request (${asArray(preview["parts"]).length} part(s))? [y/N]: `, "Run launch aborted by user.");
+  const { body: request } = await client.request("POST", REQUESTS, {
+    jsonBody: { preview_id: previewId }, headers: { "Idempotency-Key": randomUUID() },
+  });
+  const id = request["id"];
+  if (typeof id !== "string" || !REQUEST_ID.test(id)) {
+    throw new CliError("The server response is missing a valid evaluation request ID.");
+  }
+  const displayUrl = oneLine(resolveDisplayUrl(client.serverUrl, request["url"]));
+  const url = displayUrl === "" ? "" : ` (${displayUrl})`;
+  if (!ctx.global.json) {
+    const waiting = ctx.flag("wait") ? ". Waiting for completion…" : "";
+    out(`Launched eval request ${id}${url}${waiting}`);
+  }
+  if (ctx.flag("wait")) {
+    return waitForRequest(ctx, client, id, url, preview, request, interval, timeout);
+  }
+  if (ctx.global.json) {
+    emitJson({ ok: true, preview, request });
+  }
+  return EXIT_OK;
+}
+
+async function runs(ctx: CommandContext): Promise<number> {
+  const query = {
+    lane: ctx.opt("lane"), status: ctx.opt("status"), q: ctx.opt("search"),
+    limit: integerOption(ctx, "limit", 20), offset: integerOption(ctx, "offset"),
+  };
+  const { body } = await ctx.client().request("GET", RUNS, { query });
+  if (ctx.global.json) {
+    emitJson(body);
+  } else {
+    const rows = asArray(body["runs"]).filter(isObject).map((item) => {
+      const summary = asObject(item["summary"]);
+      const score = `${displayText(summary["passed"] ?? 0)}/${displayText(summary["total"] ?? 0)}`;
+      return [item["id"], item["lane"], item["status"], item["started_at"], score, item["title"]];
+    });
+    out(rows.length === 0 ? "No runs found." : formatTable(["RUN_ID", "LANE", "STATUS", "STARTED_AT", "PASSED", "TITLE"], rows));
+  }
+  return EXIT_OK;
+}
+
+async function status(ctx: CommandContext): Promise<number> {
+  const id = ctx.positionals[0]?.trim() ?? "";
+  if (id === "" || id === "." || id === "..") {
+    throw new CliError("Pass an evaluation request ID or run ID.", { exitCode: EXIT_VALIDATION });
+  }
+  const requestId = REQUEST_ID.test(id);
+  const path = requestId ? `${REQUESTS}/${id}` : `${RUNS}/${encodeURIComponent(id)}`;
+  const { body } = await ctx.client().request("GET", path);
+  if (ctx.global.json) {
+    emitJson(body);
+  } else if (requestId) {
+    printRequestView(body);
+  } else {
+    const run = isObject(body["run"]) ? body["run"] : body;
+    const summary = asObject(run["summary"]);
+    out(`Run ${displayText(run["id"])} (${displayText(run["lane"])}, status=${displayText(run["status"])})`);
+    out(`Title ${displayText(run["title"])}  Cases ${displayText(summary["passed"] ?? 0)}/${displayText(summary["total"] ?? 0)} passed ` +
+      `(failed=${displayText(summary["failed"] ?? 0)}, incomplete=${displayText(summary["incomplete"] ?? 0)})`);
+    const cases = asArray(body["cases"]).filter(isObject);
+    if (cases.length > 0) {
+      out(formatTable(["CASE_ID", "VERDICT", "DUR_S", "TITLE"], cases.map((item) =>
+        [item["id"], item["verdict"], item["duration_s"], item["title"]])));
+    }
+  }
+  return EXIT_OK;
+}
+
+export const runCommands: readonly CommandSpec[] = [
+  {
+    name: "run", summary: "Preview and launch an evaluation run",
+    usage: "run [<id|key>...] [--lane voice|text] [--group IDS] [--hub] [--yes] [--wait]", positionals: { min: 0, max: 2000 },
+    options: {
+      id: { type: "string", multiple: true, placeholder: "ID", description: "Scenario ID or variant key (repeatable or comma-separated)" },
+      lane: { type: "string", placeholder: "LANE", choices: ["voice", "text"], description: "Lane to run a bare scenario ID in (default: every lane it has)" },
+      group: {
+        type: "string", multiple: true, placeholder: "IDS",
+        description: "Scenario IDs for one test with several callers at once, one ID per caller, comma-separated; 'default' lets the server choose",
+      },
+      hub: { type: "boolean", description: "Capture the screen share through the hub on voice screen tests" },
+      yes,
+      wait: { type: "boolean", description: "Poll until the request finishes" },
+      "poll-interval": { type: "string", placeholder: "SECONDS", description: "Seconds between polls with --wait", default: "5" },
+      timeout: { type: "string", placeholder: "SECONDS", description: "Seconds to wait before giving up with --wait", default: "7200" },
+    },
+    handler: run,
+  },
+  {
+    name: "runs", summary: "List evaluation runs",
+    usage: "runs [--lane voice|text|all] [--status passed|failed|incomplete|all] [--limit N] [--offset N] [-q TEXT]",
+    options: {
+      lane: { type: "string", placeholder: "LANE", choices: ["voice", "text", "all"], description: "Only runs of this lane" },
+      status: { type: "string", placeholder: "STATUS", choices: ["passed", "failed", "incomplete", "all"], description: "Only runs with this outcome" },
+      limit: { type: "string", placeholder: "N", description: "How many runs to list", default: "20" },
+      offset: { type: "string", placeholder: "N", description: "Skip this many runs" },
+      search: { type: "string", short: "q", placeholder: "TEXT", description: "Free-text search" },
+    },
+    handler: runs,
+  },
+  {
+    name: "status", summary: "Show an evaluation request or a run", usage: "status <request-id|run-id>",
+    positionals: { min: 1, max: 1 }, handler: status,
+  },
+];
