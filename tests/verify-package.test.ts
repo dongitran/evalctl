@@ -38,6 +38,7 @@ describe("findPackProblems", () => {
     "dist/sub/.hidden/x.js",
     "dist/readme.txt",
     "CONTRIBUTING.md",
+    "skills/evalctl/SKILL.md",
   ])("flags %s as something that should not ship", (path) => {
     expect(findPackProblems(pack([...GOOD_FILES, path]))).toEqual([`unexpected file in the package: ${path}`]);
   });

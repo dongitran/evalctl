@@ -129,6 +129,14 @@ The client sends saved tokens only to the server origin that issued them and ref
 
 Server responses map to these codes by HTTP status: 401 and 403 give 3; 409 and 428 give 4; 400 and 422 give 2; every other failure, including 429 and 5xx, gives 1. A `429` with a short `Retry-After` is retried a few times first; a longer wait is reported at once with the number of seconds. A missing server address counts as an authentication problem (3), because nothing can be signed in without one. Under `--json`, CLI and HTTP errors emit `{ ok: false, error, message, exit_code }`, while structured-result commands (`doctor`, validation 422 responses, and `run` preview/wait outcomes) emit their command-specific JSON documents alongside the non-zero exit code.
 
+## Agent skill
+
+An Agent Skills guide for automated coding agents using `evalctl` lives at [skills/evalctl/SKILL.md](skills/evalctl/SKILL.md). Install it with:
+
+```sh
+npx skills add dongitran/evalctl
+```
+
 ## Development
 
 ```sh
