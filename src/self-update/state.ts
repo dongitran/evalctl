@@ -296,6 +296,7 @@ function createExclusiveLockFile(filePath: string, pid: number, token: string, n
     }
     throw err;
   }
+  let committed = false;
   try {
     const payload = `${JSON.stringify({ pid, token, at: now.toISOString() })}\n`;
     const bytes = Buffer.from(payload, "utf8");
@@ -311,8 +312,19 @@ function createExclusiveLockFile(filePath: string, pid: number, token: string, n
     } catch {
       // Best-effort mtime alignment.
     }
+    committed = true;
   } finally {
-    closeSync(fd);
+    try {
+      closeSync(fd);
+    } finally {
+      if (!committed) {
+        try {
+          unlinkIfPresent(filePath);
+        } catch {
+          // Best-effort cleanup of an incomplete lock file.
+        }
+      }
+    }
   }
   return true;
 }
@@ -434,6 +446,9 @@ export function acquireUpdateLock(
 
   const stats = tryLstat(lockPath);
   if (stats === undefined) {
+    if (createExclusiveLockFile(lockPath, process.pid, token, now)) {
+      return { token, release: () => releaseOwnedFile(lockPath, token) };
+    }
     return undefined;
   }
   assertRegularFileLock(lockPath, stats);

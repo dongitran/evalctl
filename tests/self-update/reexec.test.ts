@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { constants as osConstants, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -283,20 +283,25 @@ describe("reexecProcess", () => {
       }),
     ).rejects.toThrow("sync spawn failed");
 
-    // When runtime.execve is omitted on POSIX and process.execve throws, falls back to child spawn cleanly.
+    // When runtime.execve is omitted on POSIX and process.execve throws after preflight passes, falls back to child spawn cleanly.
     if (posix && typeof process.execve === "function") {
+      const realEntry = join(tempDir, "valid-entry.js");
+      writeFileSync(realEntry, "");
       const execveSpy = vi.spyOn(process, "execve").mockImplementation(() => {
         throw new Error("ENOENT");
       });
       try {
         const fallbackChild = new MockSpawnChild();
-        const result = await reexecProcess(baseRequest, {
-          platform: "linux",
-          spawnImpl: () => {
-            queueMicrotask(() => fallbackChild.emit("exit", 0, null));
-            return fallbackChild;
+        const result = await reexecProcess(
+          { ...baseRequest, entryPath: realEntry },
+          {
+            platform: "linux",
+            spawnImpl: () => {
+              queueMicrotask(() => fallbackChild.emit("exit", 0, null));
+              return fallbackChild;
+            },
           },
-        });
+        );
         expect(execveSpy).toHaveBeenCalledTimes(1);
         expect(result).toEqual({ exitCode: 0 });
       } finally {
@@ -304,4 +309,74 @@ describe("reexecProcess", () => {
       }
     }
   });
+
+  it.skipIf(!posix)(
+    "preflights execPath/entryPath before real process.execve so missing or 0o644 execPath rejects cleanly without SIGABRT",
+    async () => {
+      const validEntry = join(tempDir, "entry.mjs");
+      writeFileSync(validEntry, "process.exit(0);\n");
+
+      const missingExec = join(tempDir, "missing-node");
+      await expect(
+        reexecProcess(
+          {
+            execPath: missingExec,
+            execArgv: [],
+            entryPath: validEntry,
+            args: [],
+            env: { ...process.env },
+          },
+          { platform: "linux" },
+        ),
+      ).rejects.toThrow(/ENOENT/);
+
+      const nonExec = join(tempDir, "non-exec-node");
+      writeFileSync(nonExec, "#!/bin/sh\nexit 0\n");
+      chmodSync(nonExec, 0o644);
+      await expect(
+        reexecProcess(
+          {
+            execPath: nonExec,
+            execArgv: [],
+            entryPath: validEntry,
+            args: [],
+            env: { ...process.env },
+          },
+          { platform: "linux" },
+        ),
+      ).rejects.toThrow(/EACCES/);
+
+      // Preflight also skips process.execve when execPath is a directory or entryPath is missing/symlink.
+      if (typeof process.execve === "function") {
+        const execveSpy = vi.spyOn(process, "execve").mockImplementation(() => {
+          throw new Error("should not have invoked process.execve");
+        });
+        try {
+          const dirExec = join(tempDir, "exec-dir");
+          mkdirSync(dirExec);
+          const linkEntry = join(tempDir, "linked-entry.mjs");
+          symlinkSync(validEntry, linkEntry);
+
+          for (const badReq of [
+            { ...baseRequest, execPath: dirExec, entryPath: validEntry },
+            { ...baseRequest, entryPath: join(tempDir, "missing-entry.mjs") },
+            { ...baseRequest, entryPath: linkEntry },
+          ]) {
+            const child = new MockSpawnChild();
+            const res = await reexecProcess(badReq, {
+              platform: "linux",
+              spawnImpl: () => {
+                queueMicrotask(() => child.emit("exit", 0, null));
+                return child;
+              },
+            });
+            expect(res).toEqual({ exitCode: 0 });
+          }
+          expect(execveSpy).not.toHaveBeenCalled();
+        } finally {
+          execveSpy.mockRestore();
+        }
+      }
+    },
+  );
 });

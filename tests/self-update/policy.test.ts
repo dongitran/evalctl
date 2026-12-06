@@ -216,6 +216,17 @@ describe("resolveUpdatePolicy", () => {
       reason: "set by EVALCTL_AUTO_UPDATE",
       explicit: true,
     });
+
+    expect(
+      resolveUpdatePolicy({
+        env: { CI: "1", VITEST: "true", NO_UPDATE_NOTIFIER: "1", [ENV_AUTO_UPDATE]: "notify" },
+        location: WRITABLE_NPM,
+      }),
+    ).toEqual({
+      policy: "notify",
+      reason: "set by EVALCTL_AUTO_UPDATE",
+      explicit: true,
+    });
   });
 
   it("forces off for local, npx, and unknown locations in both auto and manual modes", () => {

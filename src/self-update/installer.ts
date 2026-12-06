@@ -2,24 +2,26 @@ import { spawn, type SpawnOptions } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { posix as posixPath, win32 as win32Path } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { redactUrl } from "../config.js";
-import { errorMessage, oneLine, truncate } from "../util.js";
+import { errorMessage } from "../util.js";
 import { PACKAGE_NAME, type InstallKind, type InstallLocation } from "./install-location.js";
 import { ENV_AUTO_UPDATE } from "./policy.js";
-import { DEFAULT_NPM_REGISTRY, normalizeRegistryUrl } from "./registry.js";
+import { DEFAULT_NPM_REGISTRY, normalizeRegistryUrl, sanitizeReason } from "./registry.js";
 import { isCanonicalStableVersion } from "./semver.js";
 
 export const DEFAULT_INSTALL_TIMEOUT_MS = 180_000;
 
 const MAX_STDERR_CHARS = 4_000;
-const MAX_REASON_CHARS = 240;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const PACKAGE_SPEC_RE = /^evalctl@\d+\.\d+\.\d+$/;
+const NPM_LOG_FOOTER_RE = /^npm (?:error|ERR!) A complete log of this run can be found in:/i;
 
 const SCRUBBED_ENV_KEYS: ReadonlySet<string> = new Set([
   "node_options",
   "npm_config_ignore_scripts",
+  "npm_config_offline",
   "npm_config_onload_script",
+  "npm_config_prefer_offline",
+  "npm_config_registry",
   "npm_config_script_shell",
 ]);
 
@@ -69,21 +71,20 @@ export interface RunInstallOptions {
   readonly spawnImpl?: SpawnLike;
 }
 
-function sanitizeReason(text: string): string {
-  // Redact before truncating so credentials in a long URL are never exposed by cutting off `@host`.
-  const redacted = oneLine(redactUrl(text));
-  return oneLine(redactUrl(truncate(redacted, MAX_REASON_CHARS)));
-}
-
 function extractLastNonEmptyLine(text: string): string | undefined {
   const lines = text.split(/\r\n|\n|\r/);
+  let fallback: string | undefined;
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i]?.trim();
-    if (line !== undefined && line !== "") {
+    if (line === undefined || line === "") {
+      continue;
+    }
+    fallback ??= line;
+    if (!NPM_LOG_FOOTER_RE.test(line)) {
       return line;
     }
   }
-  return undefined;
+  return fallback;
 }
 
 function normalizeTimeoutMs(raw: number | undefined): number {
@@ -191,6 +192,7 @@ export function buildInstallCommand(options: BuildInstallCommandOptions): Instal
           spec,
           "--registry",
           safeRegistryUrl,
+          "--prefer-online",
           "--ignore-scripts",
           "--no-fund",
           "--no-audit",
@@ -240,7 +242,7 @@ export function buildInstallCommand(options: BuildInstallCommandOptions): Instal
   }
 }
 
-/** Returns a cloned environment with secrets, `NODE_OPTIONS`, and npm script hooks stripped case-insensitively. */
+/** Returns a cloned environment with secrets, `NODE_OPTIONS`, and npm script/offline/registry overrides stripped case-insensitively. */
 export function sanitizeInstallerEnv(
   sourceEnv: NodeJS.ProcessEnv,
   extraEnv?: Readonly<Record<string, string>>,

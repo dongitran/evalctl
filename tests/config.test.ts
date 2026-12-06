@@ -8,6 +8,7 @@ import {
   isNonLoopbackHttp,
   loadConfig,
   normalizeServerUrl,
+  redactUrl,
   resolveConfigPath,
   resolveServer,
   resolveToken,
@@ -374,5 +375,29 @@ describe("withoutTokenFields", () => {
     expect(config).toEqual({ server: "https://eval.example.com", email: "qa@example.com" });
     expect(removed).toBe(true);
     expect(withoutTokenFields({ server: "https://eval.example.com" }).removed).toBe(false);
+  });
+});
+
+describe("redactUrl", () => {
+  it("preserves scheme/slashes while redacting credentials and ignoring @ inside query or fragment", () => {
+    expect(redactUrl("https://user:pw@example.com")).toBe("https://***@example.com");
+    expect(redactUrl("http://user:pw@127.0.0.1:8080/path?next=a@b#c@d")).toBe(
+      "http://***@127.0.0.1:8080/path?next=a@b#c@d",
+    );
+    expect(redactUrl("user:pw@example.com")).toBe("***@example.com");
+    expect(redactUrl("https:///user:pw@example.com")).toBe("https:///***@example.com");
+    expect(redactUrl("///user:pw@example.com")).toBe("///***@example.com");
+    expect(redactUrl("https://example.com/path?a=user@b#frag@c")).toBe("https://example.com/path?a=user@b#frag@c");
+    expect(redactUrl("failed at https://alice:secret@example.com/a@example.org retry")).toBe(
+      "failed at https://***@example.org retry",
+    );
+  });
+
+  it("runs in linear time on long slash-heavy inputs (ReDoS regression)", () => {
+    const start = performance.now();
+    expect(redactUrl(`${"/".repeat(4000)}x`)).toBe(`${"/".repeat(4000)}x`);
+    expect(redactUrl(`${"/".repeat(4000)}user:secret@example.com`)).toBe(`${"/".repeat(4000)}***@example.com`);
+    expect(redactUrl(`${"a/".repeat(20_000)}user:secret@example.com`)).toBe("***@example.com");
+    expect(performance.now() - start).toBeLessThan(250);
   });
 });

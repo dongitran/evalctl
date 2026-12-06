@@ -120,6 +120,18 @@ describe("findPackageManifest", () => {
     expect(findPackageManifest("/opt/pkg/a/b/c/d/e/f/g", "evalctl", reader)).toBeUndefined();
     expect(findPackageManifest("/nope/x", "evalctl", reader)).toBeUndefined();
   });
+
+  it("handles Windows backslash and drive-letter paths directly", () => {
+    const winPkg = "D:\\Tools\\npm\\node_modules\\evalctl";
+    const reader = (d: string): PackageManifest | undefined =>
+      d === winPkg ? { name: "evalctl", version: "0.1.6" } : undefined;
+
+    expect(findPackageManifest(`${winPkg}\\dist`, "evalctl", reader)).toEqual({
+      directory: winPkg,
+      manifest: { name: "evalctl", version: "0.1.6" },
+    });
+    expect(findPackageManifest("D:\\Other\\dir", "evalctl", reader)).toBeUndefined();
+  });
 });
 
 describe("detectInstallLocation", () => {
@@ -183,6 +195,7 @@ describe("detectInstallLocation", () => {
 
   it.each([
     ["npm _npx cache", "/tmp/npm-cache/_npx/abc123/node_modules/evalctl/dist/index.js"],
+    ["npx nested inside volta", "/opt/dev/.volta/tools/image/packages/npm/_npx/abc123/node_modules/evalctl/dist/index.js"],
     ["yarn dlx", "/tmp/xfs-42/dlx-abc123/node_modules/evalctl/dist/index.js"],
     ["pnpm dlx", "/opt/share/pnpm/dlx/hash99/1/node_modules/evalctl/dist/index.js"],
     ["pnpm cache dlx", "/opt/state/.cache/pnpm/dlx/hash99/1/node_modules/evalctl/dist/index.js"],

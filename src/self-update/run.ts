@@ -2,10 +2,9 @@ import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { posix as posixPath, win32 as win32Path } from "node:path";
-import { redactUrl } from "../config.js";
 import { tryLstat } from "../fsutil.js";
 import { errOut } from "../output.js";
-import { errorMessage, oneLine, truncate, utcNowIso } from "../util.js";
+import { errorMessage, nonEmptyString, utcNowIso } from "../util.js";
 import { PROGRAM, VERSION } from "../version.js";
 import {
   detectInstallLocation,
@@ -32,11 +31,14 @@ import {
 import { reexecEnvironment, reexecProcess, resolveVerifiedEntryPath, type ReexecImpl } from "./reexec.js";
 import {
   DEFAULT_CHECK_TIMEOUT_MS,
+  ENV_NPM_REGISTRY,
   fetchLatestVersion,
   MANUAL_CHECK_TIMEOUT_MS,
   readUserNpmrc,
   resolveRegistryUrl,
+  sanitizeReason,
   type LatestVersionResult,
+  type ResolvedRegistryUrl,
 } from "./registry.js";
 import { isCanonicalStableVersion, isNewerStableRelease } from "./semver.js";
 import {
@@ -55,8 +57,6 @@ import {
 export const FAILURE_BACKOFF_MS = 15 * 60_000;
 export const NOTIFY_INTERVAL_MS = 24 * 60 * 60_000;
 export const INSTALL_RETRY_BACKOFF_MS = 24 * 60 * 60_000;
-
-const MAX_REASON_CHARS = 240;
 
 export type SelfUpdateOutcome =
   | { readonly kind: "skipped"; readonly reason: string }
@@ -115,9 +115,18 @@ export interface SelfUpdateOptions {
   readonly silent?: boolean;
 }
 
-function sanitizeReason(text: string): string {
-  const redacted = oneLine(redactUrl(text));
-  return oneLine(redactUrl(truncate(redacted, MAX_REASON_CHARS)));
+function resolveRuntimeRegistry(runtime: SelfUpdateRuntime): ResolvedRegistryUrl {
+  const npmrc =
+    nonEmptyString(runtime.env[ENV_NPM_REGISTRY]) !== undefined ? undefined : runtime.readNpmrc(runtime.homeDirectory);
+  return resolveRegistryUrl(runtime.env, npmrc);
+}
+
+function failOrSkip(runtime: SelfUpdateRuntime, manual: boolean, reason: string, latest = ""): SelfUpdateOutcome {
+  if (manual) {
+    return { kind: "failed", latest, reason };
+  }
+  debugLog(runtime, `skipped: ${reason}`);
+  return { kind: "skipped", reason };
 }
 
 function resolveRuntime(overrides?: Partial<SelfUpdateRuntime>): SelfUpdateRuntime {
@@ -209,11 +218,7 @@ function handleCheckFailure(
     (prev) => ({ ...prev, lastFailureAt: nowIso, lastFailureReason: reason }),
     runtime,
   );
-  if (manual) {
-    return { kind: "failed", latest: "", reason };
-  }
-  debugLog(runtime, `skipped: ${reason}`);
-  return { kind: "skipped", reason };
+  return failOrSkip(runtime, manual, reason);
 }
 
 function handleInstallFailure(
@@ -345,7 +350,7 @@ export async function inspectSelfUpdate(
   const manual = options?.manual ?? true;
   const location = detectRuntimeLocation(runtime);
   const policy = resolveUpdatePolicy({ env: runtime.env, location, manual });
-  const registry = resolveRegistryUrl(runtime.env, runtime.readNpmrc(runtime.homeDirectory));
+  const registry = resolveRuntimeRegistry(runtime);
   const statePath = resolveUpdateStatePath(runtime.stateDir);
 
   let latestResult: LatestVersionResult | undefined;
@@ -427,14 +432,10 @@ export async function runSelfUpdate(
       }
     }
 
-    // 3. Resolve registry URL lazily from $HOME/.npmrc / EVALCTL_NPM_REGISTRY.
-    const registry = resolveRegistryUrl(runtime.env, runtime.readNpmrc(runtime.homeDirectory));
+    // 3. Resolve registry URL lazily from EVALCTL_NPM_REGISTRY or $HOME/.npmrc.
+    const registry = resolveRuntimeRegistry(runtime);
     if (registry.error !== undefined) {
-      if (manual) {
-        return { kind: "failed", latest: "", reason: registry.error };
-      }
-      debugLog(runtime, `skipped: ${registry.error}`);
-      return { kind: "skipped", reason: registry.error };
+      return failOrSkip(runtime, manual, registry.error);
     }
 
     // 4. Resolve latest version via prefetched result, cache, 15m failure backoff, or fresh registry check.
@@ -449,11 +450,10 @@ export async function runSelfUpdate(
     if (options.prefetchedLatest !== undefined) {
       const prefetched = options.prefetchedLatest;
       if (!prefetched.ok) {
-        return handleCheckFailure(runtime, statePath, nowIso, prefetched.reason, manual);
+        return handleCheckFailure(runtime, statePath, nowIso, sanitizeReason(prefetched.reason), manual);
       }
       if (!isCanonicalStableVersion(prefetched.version)) {
-        const reason = "registry returned an invalid version";
-        return manual ? { kind: "failed", latest: "", reason } : { kind: "skipped", reason };
+        return failOrSkip(runtime, manual, "registry returned an invalid version");
       }
       latest = prefetched.version;
       state = tryPatchUpdateState(
@@ -520,7 +520,9 @@ export async function runSelfUpdate(
       state.lastInstall.version === latest &&
       ageMs(state.lastInstall.at, nowMs) < INSTALL_RETRY_BACKOFF_MS
     ) {
-      const reason = state.lastInstall.reason ?? `recent install attempt to ${latest} failed`;
+      const cachedReason =
+        state.lastInstall.reason !== undefined ? sanitizeReason(state.lastInstall.reason).trim() : "";
+      const reason = cachedReason !== "" ? cachedReason : `recent install attempt to ${latest} failed`;
       maybeNotifyOnce(
         runtime,
         statePath,
@@ -564,12 +566,7 @@ export async function runSelfUpdate(
     // 9. Verify private stateDir and acquire exclusive lock before running installer.
     const dirCheck = runtime.inspectStateDir(runtime.stateDir);
     if (!dirCheck.ok) {
-      const reason = dirCheck.reason ?? "state directory is not writable";
-      if (manual) {
-        return { kind: "failed", latest, reason };
-      }
-      debugLog(runtime, `skipped: ${reason}`);
-      return { kind: "skipped", reason };
+      return failOrSkip(runtime, manual, dirCheck.reason ?? "state directory is not writable", latest);
     }
 
     const lockPath = resolveUpdateLockPath(runtime.stateDir);
@@ -581,21 +578,16 @@ export async function runSelfUpdate(
         ...(runtime.isPidAlive === undefined ? {} : { isPidAlive: runtime.isPidAlive }),
       });
     } catch (err) {
-      const reason = sanitizeReason(errorMessage(err));
-      if (manual) {
-        return { kind: "failed", latest, reason };
-      }
-      debugLog(runtime, `skipped: ${reason}`);
-      return { kind: "skipped", reason };
+      return failOrSkip(runtime, manual, sanitizeReason(errorMessage(err)), latest);
     }
 
     if (lock === undefined) {
-      if (manual) {
-        return { kind: "failed", latest, reason: "another update is already in progress" };
-      }
-      const reason = "another update is in progress";
-      debugLog(runtime, `skipped: ${reason}`);
-      return { kind: "skipped", reason };
+      return failOrSkip(
+        runtime,
+        manual,
+        manual ? "another update is already in progress" : "another update is in progress",
+        latest,
+      );
     }
 
     // 10. Install and verify under the lock, always releasing before re-exec (since execve does not return).
@@ -680,11 +672,6 @@ export async function runSelfUpdate(
       return { kind: "updated", from: runtime.currentVersion, to: latest };
     }
   } catch (err) {
-    const reason = sanitizeReason(errorMessage(err));
-    if (manual) {
-      return { kind: "failed", latest: knownLatest, reason };
-    }
-    debugLog(runtime, `skipped: ${reason}`);
-    return { kind: "skipped", reason };
+    return failOrSkip(runtime, manual, sanitizeReason(errorMessage(err)), knownLatest);
   }
 }

@@ -5,6 +5,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -53,6 +54,7 @@ interface Fixture {
   readonly binPath: string;
   readonly pkgDir: string;
   readonly entryPath: string;
+  readonly execPath: string;
   readonly homeDir: string;
   readonly stateDir: string;
   readonly statePath: string;
@@ -61,25 +63,32 @@ interface Fixture {
 
 function createNpmGlobalFixture(root: string, version = "0.1.5", includeDistEntry = true): Fixture {
   const prefix = join(root, "prefix");
-  const binDir = join(prefix, "bin");
-  const pkgDir = join(prefix, "lib", "node_modules", "evalctl");
+  const pkgDir = posix
+    ? join(prefix, "lib", "node_modules", "evalctl")
+    : join(prefix, "node_modules", "evalctl");
   const distDir = join(pkgDir, "dist");
   const entryPath = join(distDir, "index.js");
-  const binPath = join(binDir, "evalctl");
+  const binPath = posix ? join(prefix, "bin", "evalctl") : join(prefix, "evalctl.cmd");
+  const nodeDir = join(root, "node");
+  const execPath = join(nodeDir, posix ? "node" : "node.exe");
+  const bundledNpmCli = join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js");
   const homeDir = join(root, "home");
   const stateDir = join(root, "state");
 
-  mkdirSync(binDir, { recursive: true });
   mkdirSync(distDir, { recursive: true });
   mkdirSync(homeDir, { recursive: true });
+  mkdirSync(join(nodeDir, "node_modules", "npm", "bin"), { recursive: true });
+  writeFileSync(execPath, "");
+  writeFileSync(bundledNpmCli, "");
   writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "evalctl", version }));
   if (includeDistEntry) {
     writeFileSync(entryPath, "#!/usr/bin/env node\n");
   }
   if (posix) {
+    mkdirSync(join(prefix, "bin"), { recursive: true });
     symlinkSync(entryPath, binPath);
   } else {
-    writeFileSync(binPath, "#!/usr/bin/env node\n");
+    writeFileSync(binPath, "@echo off\r\n");
   }
 
   return {
@@ -87,6 +96,7 @@ function createNpmGlobalFixture(root: string, version = "0.1.5", includeDistEntr
     binPath,
     pkgDir,
     entryPath,
+    execPath,
     homeDir,
     stateDir,
     statePath: resolveUpdateStatePath(stateDir),
@@ -113,11 +123,11 @@ function makeBaseRuntime(
   overrides: Partial<SelfUpdateRuntime> = {},
 ): Partial<SelfUpdateRuntime> {
   return {
-    env: { PATH: process.env["PATH"] ?? "/usr/bin" },
-    argv: [process.execPath, fixture.binPath, "scenarios", "list"],
-    execPath: process.execPath,
+    env: { PATH: process.env["PATH"] ?? (posix ? "/usr/bin" : "C:\\Windows\\System32") },
+    argv: [fixture.execPath, fixture.binPath, "scenarios", "list"],
+    execPath: fixture.execPath,
     execArgv: [],
-    platform: "linux",
+    platform: process.platform,
     homeDirectory: fixture.homeDir,
     stateDir: fixture.stateDir,
     now: () => new Date("2026-12-06T12:00:00Z"),
@@ -125,6 +135,12 @@ function makeBaseRuntime(
     currentVersion: "0.1.5",
     readNpmrc: () => undefined,
     notice: () => {},
+    ...(posix
+      ? {}
+      : {
+          realpath: (target: string) =>
+            target === fixture.binPath ? realpathSync(fixture.entryPath) : realpathSync(target),
+        }),
     ...overrides,
   };
 }
@@ -201,7 +217,8 @@ describe("read-only and symlinked state directory handling", () => {
     mkdirSync(fixture.stateDir, { recursive: true });
     let fetchCalls = 0;
 
-    if (posix) {
+    const canEnforceReadOnly = posix && process.getuid?.() !== 0;
+    if (canEnforceReadOnly) {
       chmodSync(fixture.stateDir, 0o500);
     }
 
@@ -209,7 +226,7 @@ describe("read-only and symlinked state directory handling", () => {
       const autoOutcome = await runSelfUpdate(
         {},
         makeBaseRuntime(fixture, {
-          ...(posix ? {} : { inspectStateDir: () => ({ ok: false, reason: "read-only" }) }),
+          ...(canEnforceReadOnly ? {} : { inspectStateDir: () => ({ ok: false, reason: "read-only" }) }),
           fetchImpl: async () => {
             fetchCalls += 1;
             return new Response(JSON.stringify({ latest: "0.2.0" }), { status: 200 });
@@ -232,7 +249,7 @@ describe("read-only and symlinked state directory handling", () => {
       const manualOutcome = await runSelfUpdate(
         { manual: true },
         makeBaseRuntime(fixture, {
-          ...(posix ? {} : { inspectStateDir: () => ({ ok: false, reason: "read-only" }) }),
+          ...(canEnforceReadOnly ? {} : { inspectStateDir: () => ({ ok: false, reason: "read-only" }) }),
           fetchImpl: jsonFetch("0.2.0"),
         }),
       );
@@ -241,7 +258,7 @@ describe("read-only and symlinked state directory handling", () => {
         expect(manualOutcome.latest).toBe("0.2.0");
       }
     } finally {
-      if (posix) {
+      if (canEnforceReadOnly) {
         chmodSync(fixture.stateDir, 0o700);
       }
     }
@@ -284,10 +301,15 @@ describe("registry resolution, caching, and 15m offline failure backoff", () => 
     let currentTime = new Date("2026-12-06T12:00:00Z");
     const requestedUrls: string[] = [];
 
+    let envNpmrcCalls = 0;
     const badRegAuto = await runSelfUpdate(
       {},
       makeBaseRuntime(fixture, {
         env: { EVALCTL_NPM_REGISTRY: "http://insecure.example.org" },
+        readNpmrc: () => {
+          envNpmrcCalls += 1;
+          return undefined;
+        },
         fetchImpl: async (url) => {
           requestedUrls.push(String(url));
           return new Response("{}");
@@ -296,6 +318,21 @@ describe("registry resolution, caching, and 15m offline failure backoff", () => 
     );
     expect(badRegAuto.kind).toBe("skipped");
     expect(requestedUrls).toEqual([]);
+    expect(envNpmrcCalls).toBe(0);
+
+    // Non-empty EVALCTL_NPM_REGISTRY skips readNpmrc in inspectSelfUpdate as well.
+    await inspectSelfUpdate(
+      { manual: true },
+      makeBaseRuntime(fixture, {
+        env: { EVALCTL_NPM_REGISTRY: "https://mirror.example.org" },
+        readNpmrc: () => {
+          envNpmrcCalls += 1;
+          return undefined;
+        },
+        fetchImpl: jsonFetch("0.1.5"),
+      }),
+    );
+    expect(envNpmrcCalls).toBe(0);
 
     const badRegManual = await runSelfUpdate(
       { manual: true },
@@ -528,7 +565,37 @@ describe("notify policy, 24h install failure backoff, and lock contention", () =
     expect(autoBackedOff).toEqual({ kind: "notified", latest: "0.2.0", reason: "EACCES" });
     expect(spawnCalls).toBe(0);
 
-    // Newer version 0.2.1 bypasses 0.2.0 failure backoff and tries install.
+    // Manual mode bypasses 24h failure backoff and retries the exact same version 0.2.0.
+    const manualRetry = await runSelfUpdate(
+      { manual: true },
+      makeBaseRuntime(fixture, {
+        now: () => now,
+        fetchImpl: jsonFetch("0.2.0"),
+        spawnImpl: () => {
+          spawnCalls += 1;
+          const child = new MockSpawnChild();
+          writeFileSync(join(fixture.pkgDir, "package.json"), JSON.stringify({ name: "evalctl", version: "0.2.0" }));
+          queueMicrotask(() => child.emit("close", 0, null));
+          return child;
+        },
+      }),
+    );
+    expect(spawnCalls).toBe(1);
+    expect(manualRetry).toEqual({ kind: "updated", from: "0.1.5", to: "0.2.0" });
+
+    // Re-seed failed 0.2.0 install state; newer version 0.2.1 bypasses 0.2.0 failure backoff too.
+    writeFileSync(join(fixture.pkgDir, "package.json"), JSON.stringify({ name: "evalctl", version: "0.1.5" }));
+    writeUpdateState(fixture.statePath, {
+      version: 1,
+      checkedAt: "2026-12-06T11:55:00Z",
+      latest: "0.2.0",
+      lastInstall: {
+        version: "0.2.0",
+        at: "2026-12-06T10:00:00Z",
+        ok: false,
+        reason: "EACCES",
+      },
+    });
     const newerResult = await runSelfUpdate(
       { reexec: false },
       makeBaseRuntime(fixture, {
@@ -544,8 +611,65 @@ describe("notify policy, 24h install failure backoff, and lock contention", () =
         },
       }),
     );
-    expect(spawnCalls).toBe(1);
+    expect(spawnCalls).toBe(2);
     expect(newerResult).toEqual({ kind: "updated", from: "0.1.5", to: "0.2.1" });
+  });
+
+  it("sanitizes prefetched failure reasons and persisted state.lastInstall.reason before persisting or notifying", async () => {
+    const fixture = createNpmGlobalFixture(tempDir);
+    const now = new Date("2026-12-06T12:00:00Z");
+    const notices: string[] = [];
+
+    const prefetchedFail = await runSelfUpdate(
+      {
+        prefetchedLatest: {
+          ok: false,
+          reason: "GET https://user:secret-tok@evil.example.org/err\u001b[31m\nboom",
+        },
+      },
+      makeBaseRuntime(fixture, { now: () => now }),
+    );
+    expect(prefetchedFail.kind).toBe("skipped");
+    if (prefetchedFail.kind === "skipped") {
+      expect(prefetchedFail.reason).toContain("***@evil.example.org/err");
+      expect(prefetchedFail.reason).not.toContain("secret-tok");
+      expect(prefetchedFail.reason).not.toContain("user:");
+      expect(prefetchedFail.reason).not.toContain("\u001b");
+      expect(prefetchedFail.reason).not.toContain("\n");
+      expect(readUpdateState(fixture.statePath).lastFailureReason).toBe(prefetchedFail.reason);
+    }
+
+    writeUpdateState(fixture.statePath, {
+      version: 1,
+      checkedAt: "2026-12-06T11:55:00Z",
+      latest: "0.2.0",
+      lastInstall: {
+        version: "0.2.0",
+        at: "2026-12-06T11:30:00Z",
+        ok: false,
+        reason: "failed https://alice:secret@mirror.example.org\u001b[2J\nbad",
+      },
+    });
+    const backedOff = await runSelfUpdate(
+      {},
+      makeBaseRuntime(fixture, {
+        now: () => now,
+        notice: (line) => notices.push(line),
+      }),
+    );
+    expect(backedOff.kind).toBe("notified");
+    if (backedOff.kind === "notified") {
+      expect(backedOff.reason).toContain("***@mirror.example.org");
+      expect(backedOff.reason).not.toContain("secret");
+      expect(backedOff.reason).not.toContain("alice:");
+      expect(backedOff.reason).not.toContain("\u001b");
+      expect(backedOff.reason).not.toContain("\n");
+    }
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain("***@mirror.example.org");
+    expect(notices[0]).not.toContain("secret");
+    expect(notices[0]).not.toContain("\u001b");
+    expect(notices[0]).not.toContain("\n");
   });
 
   it("handles lock contention cleanly in auto vs manual modes", async () => {
@@ -718,6 +842,12 @@ describe("install, pnpm-global path shift verification, SIGINT, and reexec orche
       {},
       makeBaseRuntime(missingEntryFixture, {
         env: { EVALCTL_UPDATE_INTERVAL_MINUTES: "0" },
+        ...(posix
+          ? {}
+          : {
+              realpath: (target) =>
+                target === missingEntryFixture.binPath ? realpathSync(stubBin) : realpathSync(target),
+            }),
         fetchImpl: jsonFetch("0.2.0"),
         spawnImpl: () => {
           writeFileSync(
@@ -905,32 +1035,20 @@ describe("install, pnpm-global path shift verification, SIGINT, and reexec orche
         return true;
       },
     };
+    const { notice: _omitNotice, ...baseWithoutNotice } = makeBaseRuntime(fixture, {
+      argv: [fixture.execPath, fixture.binPath],
+      fetchImpl: jsonFetch("0.2.0"),
+      spawnImpl: () => {
+        const child = new MockSpawnChild();
+        queueMicrotask(() => {
+          (child.stderr as unknown as EventEmitter).emit("data", "EACCES: permission denied\n");
+          child.emit("close", 1, null);
+        });
+        return child;
+      },
+    });
     const installFail = await withOutputSinks({ stdout: sink, stderr: sink }, () =>
-      runSelfUpdate(
-        { manual: true },
-        {
-          env: { PATH: "/usr/bin" },
-          argv: [process.execPath, fixture.binPath],
-          execPath: process.execPath,
-          execArgv: [],
-          platform: "linux",
-          homeDirectory: fixture.homeDir,
-          stateDir: fixture.stateDir,
-          now: () => new Date("2026-12-06T12:00:00Z"),
-          modulePath: FAKE_BUILT_MODULE,
-          currentVersion: "0.1.5",
-          readNpmrc: () => undefined,
-          fetchImpl: jsonFetch("0.2.0"),
-          spawnImpl: () => {
-            const child = new MockSpawnChild();
-            queueMicrotask(() => {
-              (child.stderr as unknown as EventEmitter).emit("data", "EACCES: permission denied\n");
-              child.emit("close", 1, null);
-            });
-            return child;
-          },
-        },
-      ),
+      runSelfUpdate({ manual: true }, baseWithoutNotice),
     );
     expect(installFail).toEqual({
       kind: "failed",
@@ -947,17 +1065,20 @@ describe("install, pnpm-global path shift verification, SIGINT, and reexec orche
     expect(stderrLines.join("")).toContain("evalctl: update to 0.2.0 failed (EACCES: permission denied)");
 
     // Post-install realpath throw and missing manifest after install.
-    let realpathCount = 0;
+    let binRealpathCount = 0;
     const realpathFail = await runSelfUpdate(
       { manual: true },
       makeBaseRuntime(fixture, {
         fetchImpl: jsonFetch("0.2.0"),
         realpath: (p) => {
-          realpathCount += 1;
-          if (realpathCount >= 2) {
-            throw new Error("bin symlink vanished");
+          if (p === fixture.binPath) {
+            binRealpathCount += 1;
+            if (binRealpathCount >= 2) {
+              throw new Error("bin symlink vanished");
+            }
+            return realpathSync(fixture.entryPath);
           }
-          return fixture.entryPath.length > 0 ? fixture.entryPath : p;
+          return realpathSync(p);
         },
         spawnImpl: () => {
           const child = new MockSpawnChild();
@@ -1000,6 +1121,7 @@ describe("install, pnpm-global path shift verification, SIGINT, and reexec orche
     const silentVirtual = await runSelfUpdate(
       { silent: true },
       makeBaseRuntime(fixture, {
+        platform: "linux",
         stateDir: join(tempDir, "virtual-state"),
         env: { PATH: "/usr/bin", EVALCTL_UPDATE_INTERVAL_MINUTES: "0" },
         argv: [process.execPath, virtualPkgBin],

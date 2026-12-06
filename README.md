@@ -104,7 +104,7 @@ Global options work before or after a command or subcommand.
 
 ## Automatic updates
 
-By default, `evalctl` checks the npm registry for a newer canonical stable release at most once every 60 minutes (configurable via `EVALCTL_UPDATE_INTERVAL_MINUTES`) before running eligible commands. When installed globally with a supported package manager (`npm`, `pnpm`, `yarn`, `bun`, or `volta` on the default registry) and the install directory is writable, `evalctl` installs the update with `--ignore-scripts`, verifies the updated entrypoint, and re-executes your original command on the new binary (setting `EVALCTL_SELF_UPDATE_REEXEC=1` to prevent loops, or continuing on the current version if re-execution fails). If the install directory is read-only or `EVALCTL_AUTO_UPDATE=notify` is set, it prints a notice to standard error at most once every 24 hours per version instead. Local checkouts, linked packages, and ephemeral runner caches (`npx`, `dlx`, `bunx`) are skipped automatically.
+By default, `evalctl` checks the npm registry for a newer canonical stable release at most once every 60 minutes (configurable via `EVALCTL_UPDATE_INTERVAL_MINUTES`) before running eligible commands. When installed globally with a supported package manager (`npm`, `pnpm`, `yarn`, `bun`, or `volta` on the default registry) and the install directory is writable, `evalctl` installs the update with `--ignore-scripts` (where supported) and `npm_config_ignore_scripts=true`, verifies the updated entrypoint, and re-executes your original command on the new binary (setting `EVALCTL_SELF_UPDATE_REEXEC=1` to prevent loops, or continuing on the current version if re-execution fails). If the install directory is read-only or `EVALCTL_AUTO_UPDATE=notify` is set, it prints a notice to standard error at most once every 24 hours per version instead. Local checkouts, linked packages, and ephemeral runner caches (`npx`, `dlx`, `bunx`) are skipped automatically.
 
 Run `evalctl self-update` to check and install manually, or `evalctl self-update --check` (or `--dry-run`) to inspect installed/latest versions, effective policy, install location, and registry without writing state or modifying files. Failed registry checks back off for 15 minutes, and failed auto-installs for a given version back off for 24 hours.
 
@@ -114,7 +114,7 @@ Automatic pre-command checks are skipped when:
 - Running in CI (`CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `TF_BUILD`, `JENKINS_URL`, `CIRCLECI`) or tests (`NODE_ENV=test`, `VITEST`)
 - `--dry-run`, `--version`, `--help`, or auth/update commands (`login`, `logout`, `tokens revoke`, `tokens revoke-all`, `self-update`) run
 
-Update cache and lock files live at `$XDG_CONFIG_HOME/evalctl/update-state.json` or `~/.config/evalctl/update-state.json` (`%APPDATA%\evalctl\update-state.json` on Windows), written atomically with mode `0600` in a `0700` directory (`EVALCTL_CONFIG` does not relocate update state). Registry lookup uses `EVALCTL_NPM_REGISTRY`, then `registry=` in `$HOME/.npmrc`, defaulting to `https://registry.npmjs.org`.
+Update cache lives at `$XDG_CONFIG_HOME/evalctl/update-state.json` or `~/.config/evalctl/update-state.json` (`%APPDATA%\evalctl\update-state.json` on Windows), with sibling lock files (`update.lock`, `update.lock.reap`) in that directory, written with mode `0600` in a `0700` directory (`EVALCTL_CONFIG` does not relocate update state). Registry lookup uses `EVALCTL_NPM_REGISTRY`, then `registry=` in `$HOME/.npmrc`, defaulting to `https://registry.npmjs.org`.
 
 ## Configuration and security
 
@@ -132,7 +132,7 @@ The client sends saved tokens only to the server origin that issued them and ref
 | `EVALCTL_AUTO_UPDATE` | Controls automatic pre-command updates: `on` (default), `notify` (warn on standard error only), or `off` (disable automatic checks; manual `self-update` still runs). |
 | `EVALCTL_UPDATE_INTERVAL_MINUTES` | Minutes between cached automatic update checks (default `60`; `0` checks every eligible command; invalid or negative values fall back to `60`). |
 | `EVALCTL_NPM_REGISTRY` | Overrides the npm registry URL for update checks and installs (used before `$HOME/.npmrc` and `https://registry.npmjs.org`; requires HTTPS outside loopback). |
-| `EVALCTL_DEBUG` | When set, an unexpected internal error also prints its stack trace to standard error, and skipped or failed automatic updates log `[self-update]` traces to standard error. |
+| `EVALCTL_DEBUG` | When set, an unexpected internal error also prints its stack trace to standard error, and skipped automatic checks or state-write errors log `[self-update]` traces to standard error. |
 
 ## Exit codes
 

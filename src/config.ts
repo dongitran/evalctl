@@ -16,13 +16,31 @@ export const TOKEN_CONFIG_KEYS = ["token", "token_id", "scope", "abs_expires", "
 
 export type ServerOrigin = readonly [scheme: string, host: string, port: number];
 
+const SCHEME_OR_SLASH_PREFIX = /^(?:[a-z][a-z0-9+.-]*:\/\/+|\/+)/i;
+
 /**
  * Hides credentials a person may have typed into a URL before the URL is echoed in a message: in each word, everything
  * in front of its last `@` goes (after a scheme, extra slashes or white space), whether or not a scheme was typed
  * (`user:secret@host`, `https:///user:secret@host`). A path that happens to hold an `@` is hidden too, which is the safe side.
  */
 export function redactUrl(raw: string): string {
-  return raw.replace(/(^|[a-z][a-z0-9+.-]*:\/\/+|\/+|\s)[^\s?#]*@/gi, "$1***@");
+  if (!raw.includes("@")) {
+    return raw;
+  }
+  return raw.replace(/\S+/g, (token) => {
+    const stopIdx = token.search(/[?#]/);
+    const head = stopIdx === -1 ? token : token.slice(0, stopIdx);
+    const tail = stopIdx === -1 ? "" : token.slice(stopIdx);
+    const atIdx = head.lastIndexOf("@");
+    if (atIdx === -1) {
+      return token;
+    }
+    const prefix = SCHEME_OR_SLASH_PREFIX.exec(head)?.[0] ?? "";
+    if (prefix.length > atIdx) {
+      return token;
+    }
+    return `${prefix}***${head.slice(atIdx)}${tail}`;
+  });
 }
 
 /**

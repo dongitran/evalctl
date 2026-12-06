@@ -342,16 +342,18 @@ describe("resolveRegistryUrl", () => {
 });
 
 describe("fetchLatestVersion", () => {
-  it("rejects empty package names and invalid registry URLs before making network requests", async () => {
+  it("rejects empty or dot-segment package names and invalid registry URLs before making network requests", async () => {
     let called = false;
     const fetchImpl: typeof fetch = () => {
       called = true;
       return Promise.resolve(makeJsonResponse({ latest: "1.0.0" }));
     };
 
-    const badPkg = await fetchLatestVersion("   ", "https://registry.npmjs.org", { fetchImpl });
-    expect(badPkg.ok).toBe(false);
-    expect(called).toBe(false);
+    for (const badName of ["   ", ".", "..", " .. "]) {
+      const badPkg = await fetchLatestVersion(badName, "https://registry.npmjs.org", { fetchImpl });
+      expect(badPkg).toEqual({ ok: false, reason: "package name is invalid" });
+      expect(called).toBe(false);
+    }
 
     const badReg = await fetchLatestVersion("evalctl", "http://user:pw@mirror.example.org", { fetchImpl });
     expect(badReg.ok).toBe(false);
@@ -455,7 +457,7 @@ describe("fetchLatestVersion", () => {
     });
   });
 
-  it("falls back to Stage 2 packument on non-2xx/non-3xx (e.g. 404 or 500) using the exact same shared signal", async () => {
+  it("falls back to Stage 2 packument on non-2xx/non-3xx (e.g. 404) using the exact same shared signal", async () => {
     const signals: Array<AbortSignal | undefined> = [];
     const accepts: string[] = [];
 

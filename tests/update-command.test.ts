@@ -189,10 +189,14 @@ function createTarGz(files: ReadonlyArray<{ readonly name: string; readonly cont
   return gzipSync(Buffer.concat(blocks));
 }
 
-async function startTarballRegistry(
-  version: string,
-  sentinelPath: string,
-): Promise<{ url: string; close: () => Promise<void> }> {
+interface TarballRelease {
+  readonly manifest: Record<string, unknown>;
+  readonly tgz: Buffer;
+  readonly shasum: string;
+  readonly integrity: string;
+}
+
+function buildReleaseArtifact(version: string, sentinelPath: string): TarballRelease {
   const postinstallScript = `node -e "require('node:fs').writeFileSync(${JSON.stringify(sentinelPath)}, 'executed')"`;
   const manifest = {
     name: "evalctl",
@@ -210,42 +214,72 @@ async function startTarballRegistry(
   ]);
   const shasum = createHash("sha1").update(tgz).digest("hex");
   const integrity = `sha512-${createHash("sha512").update(tgz).digest("base64")}`;
+  return { manifest, tgz, shasum, integrity };
+}
+
+async function startTarballRegistry(
+  initialVersion: string,
+  sentinelPath: string,
+  options?: { readonly cacheControl?: string },
+): Promise<{
+  readonly url: string;
+  readonly stats: { packumentHits: number };
+  publish: (nextVersion: string) => void;
+  close: () => Promise<void>;
+}> {
+  const releases = new Map<string, TarballRelease>();
+  let latestVersion = initialVersion;
+  const stats = { packumentHits: 0 };
+
+  const publish = (nextVersion: string): void => {
+    releases.set(nextVersion, buildReleaseArtifact(nextVersion, sentinelPath));
+    latestVersion = nextVersion;
+  };
+  publish(initialVersion);
 
   let serverUrl = "";
   const server: Server = createServer((req, res) => {
     const reqUrl = req.url ?? "/";
     if (reqUrl === "/-/package/evalctl/dist-tags") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ latest: version }));
+      res.end(JSON.stringify({ latest: latestVersion }));
       return;
     }
     if (reqUrl === "/evalctl") {
-      res.writeHead(200, { "Content-Type": "application/json" });
+      stats.packumentHits += 1;
+      const versions: Record<string, unknown> = {};
+      for (const [ver, rel] of releases) {
+        versions[ver] = {
+          ...rel.manifest,
+          hasInstallScript: true,
+          dist: {
+            tarball: `${serverUrl}/evalctl/-/evalctl-${ver}.tgz`,
+            shasum: rel.shasum,
+            integrity: rel.integrity,
+          },
+        };
+      }
+      res.writeHead(200, {
+        "Content-Type": "application/json",
+        ...(options?.cacheControl === undefined ? {} : { "Cache-Control": options.cacheControl }),
+      });
       res.end(
         JSON.stringify({
           name: "evalctl",
-          "dist-tags": { latest: version },
-          versions: {
-            [version]: {
-              ...manifest,
-              hasInstallScript: true,
-              dist: {
-                tarball: `${serverUrl}/evalctl/-/evalctl-${version}.tgz`,
-                shasum,
-                integrity,
-              },
-            },
-          },
+          "dist-tags": { latest: latestVersion },
+          versions,
         }),
       );
       return;
     }
-    if (reqUrl === `/evalctl/-/evalctl-${version}.tgz`) {
+    const tgzMatch = /^\/evalctl\/-\/evalctl-(\d+\.\d+\.\d+)\.tgz$/.exec(reqUrl);
+    const matchedRel = tgzMatch?.[1] !== undefined ? releases.get(tgzMatch[1]) : undefined;
+    if (matchedRel !== undefined) {
       res.writeHead(200, {
         "Content-Type": "application/octet-stream",
-        "Content-Length": String(tgz.length),
+        "Content-Length": String(matchedRel.tgz.length),
       });
-      res.end(tgz);
+      res.end(matchedRel.tgz);
       return;
     }
     res.writeHead(404);
@@ -260,6 +294,8 @@ async function startTarballRegistry(
 
   return {
     url: serverUrl,
+    stats,
+    publish,
     close: () =>
       new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
@@ -1073,4 +1109,112 @@ describe("real npm --ignore-scripts supply-chain test", () => {
       await registry.close();
     }
   }, 30_000);
+
+  it("upgrades 0.1.6 -> 0.1.7 immediately against the same npm_config_cache even with Cache-Control: max-age=300", async () => {
+    const sentinelPath = join(tempDir, "postinstall-sentinel-cache.txt");
+    const npmCacheDir = join(tempDir, "npm-cache-prefer-online");
+    const installPrefix = join(tempDir, "cache-prefix");
+    mkdirSync(npmCacheDir, { recursive: true });
+    mkdirSync(installPrefix, { recursive: true });
+    mkdirSync(fixture.stateDir, { recursive: true });
+
+    const pkgDir = posix
+      ? join(installPrefix, "lib", "node_modules", "evalctl")
+      : join(installPrefix, "node_modules", "evalctl");
+    const binEntry = posix ? join(installPrefix, "bin", "evalctl") : join(installPrefix, "evalctl.cmd");
+    if (posix) {
+      mkdirSync(join(installPrefix, "bin"), { recursive: true });
+    }
+    mkdirSync(join(pkgDir, "dist"), { recursive: true });
+    writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "evalctl", version: "0.1.5" }));
+    writeFileSync(join(pkgDir, "dist", "index.js"), "#!/usr/bin/env node\nconsole.log('old');\n");
+    if (posix) {
+      chmodSync(join(pkgDir, "dist", "index.js"), 0o755);
+      symlinkSync(join(pkgDir, "dist", "index.js"), binEntry);
+    }
+
+    const probeCmd = buildInstallCommand({
+      location: {
+        kind: "npm-global",
+        prefix: installPrefix,
+        packageDirectory: pkgDir,
+        writable: true,
+        detail: `npm global prefix ${installPrefix}`,
+      },
+      version: "0.1.6",
+      registryUrl: "http://127.0.0.1:1",
+    });
+    if (probeCmd === undefined) {
+      return;
+    }
+
+    const registry = await startTarballRegistry("0.1.6", sentinelPath, {
+      cacheControl: "public, max-age=300",
+    });
+    try {
+      const location = {
+        kind: "npm-global" as const,
+        prefix: installPrefix,
+        packageDirectory: pkgDir,
+        writable: true,
+        detail: `npm global prefix ${installPrefix}`,
+      };
+      const cmd016 = buildInstallCommand({ location, version: "0.1.6", registryUrl: registry.url });
+      expect(cmd016).toBeDefined();
+      if (cmd016 === undefined) {
+        return;
+      }
+
+      const installEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: fixture.homeDir,
+        USERPROFILE: fixture.homeDir,
+        npm_config_cache: npmCacheDir,
+        npm_config_offline: "true",
+        npm_config_prefer_offline: "true",
+        npm_config_registry: "http://127.0.0.1:9",
+      };
+
+      const res016 = await runInstall(cmd016, {
+        cwd: fixture.stateDir,
+        env: installEnv,
+        timeoutMs: 30_000,
+      });
+      expect(res016).toEqual({ ok: true });
+      const hitsAfter016 = registry.stats.packumentHits;
+      expect(hitsAfter016).toBeGreaterThanOrEqual(1);
+
+      // Publish 0.1.7 seconds later while 0.1.6 packument is still fresh in _cacache (max-age=300).
+      registry.publish("0.1.7");
+      const cmd017 = buildInstallCommand({ location, version: "0.1.7", registryUrl: registry.url });
+      expect(cmd017).toBeDefined();
+      expect(cmd017?.args).toContain("--prefer-online");
+      if (cmd017 === undefined) {
+        return;
+      }
+
+      const res017 = await runInstall(cmd017, {
+        cwd: fixture.stateDir,
+        env: installEnv,
+        timeoutMs: 30_000,
+      });
+      expect(res017).toEqual({ ok: true });
+      expect(registry.stats.packumentHits).toBeGreaterThan(hitsAfter016);
+      expect(existsSync(sentinelPath)).toBe(false);
+
+      const installedManifest = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8")) as { version: string };
+      expect(installedManifest.version).toBe("0.1.7");
+
+      if (posix) {
+        const output = execFileSync(binEntry, [], { encoding: "utf8" }).trim();
+        expect(output).toBe("evalctl-installed-0.1.7");
+      } else {
+        const comSpec = process.env["ComSpec"] ?? "cmd.exe";
+        const output = execFileSync(comSpec, ["/d", "/c", binEntry], { encoding: "utf8" }).trim();
+        expect(output).toBe("evalctl-installed-0.1.7");
+      }
+    } finally {
+      await registry.close();
+    }
+  }, 60_000);
 });

@@ -11,6 +11,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -20,6 +21,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const fsHooks = vi.hoisted(() => ({
   onOpenSync: undefined as ((filePath: unknown, flags: unknown) => void) | undefined,
+  onLstatSync: undefined as ((filePath: unknown) => void) | undefined,
+  onWriteSync: undefined as ((fd: unknown) => void) | undefined,
 }));
 
 vi.mock("node:fs", async (importOriginal) => {
@@ -30,6 +33,14 @@ vi.mock("node:fs", async (importOriginal) => {
       fsHooks.onOpenSync?.(args[0], args[1]);
       return actual.openSync(...args);
     }) as typeof actual.openSync,
+    lstatSync: ((...args: Parameters<typeof actual.lstatSync>) => {
+      fsHooks.onLstatSync?.(args[0]);
+      return actual.lstatSync(...args);
+    }) as typeof actual.lstatSync,
+    writeSync: ((...args: Parameters<typeof actual.writeSync>) => {
+      fsHooks.onWriteSync?.(args[0]);
+      return actual.writeSync(...args);
+    }) as typeof actual.writeSync,
   };
 });
 import {
@@ -134,6 +145,8 @@ describe("inspectStateDirWritable", () => {
 
   afterEach(() => {
     fsHooks.onOpenSync = undefined;
+    fsHooks.onLstatSync = undefined;
+    fsHooks.onWriteSync = undefined;
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -203,6 +216,8 @@ describe("readUpdateState, writeUpdateState, clearFailure, and patchUpdateState"
 
   afterEach(() => {
     fsHooks.onOpenSync = undefined;
+    fsHooks.onLstatSync = undefined;
+    fsHooks.onWriteSync = undefined;
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -388,6 +403,8 @@ describe("acquireUpdateLock", () => {
 
   afterEach(() => {
     fsHooks.onOpenSync = undefined;
+    fsHooks.onLstatSync = undefined;
+    fsHooks.onWriteSync = undefined;
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -451,8 +468,19 @@ describe("acquireUpdateLock", () => {
     const current = JSON.parse(readFileSync(lockPath, "utf8")) as Record<string, unknown>;
     expect(current["token"]).toBe(newHolder?.token);
 
-    // Also refuse to unlink if file was replaced with corrupt content
+    // Refuse to unlink if file was replaced with corrupt content
+    writeFileSync(lockPath, "{corrupt");
+    utimesSync(lockPath, tLater, tLater);
     newHolder?.release();
+    expect(existsSync(lockPath)).toBe(true);
+
+    // Clean release unlinks when owner token matches
+    const finalHolder = acquireUpdateLock(lockPath, {
+      now: new Date(tLater.getTime() + DEFAULT_LOCK_STALE_MS + 1_000),
+      isPidAlive: () => true,
+    });
+    expect(finalHolder).toBeDefined();
+    finalHolder?.release();
     expect(existsSync(lockPath)).toBe(false);
   });
 
@@ -643,5 +671,40 @@ describe("acquireUpdateLock", () => {
       acquireUpdateLock(staleLock, { now: new Date(t0.getTime() + DEFAULT_LOCK_STALE_MS + 1_000), isPidAlive: () => true }),
     ).toThrow(/symbolic link/i);
     expect(readFileSync(target, "utf8")).toBe("keep");
+  });
+
+  it("retries exclusive lock creation once when EEXIST races into ENOENT, and unlinks on writeSync failure", () => {
+    const lockPath = resolveUpdateLockPath(dir);
+    const now = new Date("2026-12-06T12:00:00.000Z");
+
+    // Pre-create a lock file so O_EXCL hits EEXIST, then unlink right before tryLstat runs.
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: "vanishing", at: now.toISOString() }));
+    let simulatedRace = false;
+    fsHooks.onLstatSync = (filePath) => {
+      if (!simulatedRace && filePath === lockPath) {
+        simulatedRace = true;
+        unlinkSync(lockPath);
+      }
+    };
+    const retried = acquireUpdateLock(lockPath, { now, isPidAlive: () => true });
+    fsHooks.onLstatSync = undefined;
+    expect(simulatedRace).toBe(true);
+    expect(retried).toBeDefined();
+    expect(existsSync(lockPath)).toBe(true);
+    retried?.release();
+    expect(existsSync(lockPath)).toBe(false);
+
+    // When writeSync throws (e.g. ENOSPC), the freshly created empty lock file must be unlinked cleanly.
+    const enospcPath = join(dir, "enospc.lock");
+    fsHooks.onWriteSync = () => {
+      const err = Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+      throw err;
+    };
+    try {
+      expect(() => acquireUpdateLock(enospcPath, { now })).toThrow(/ENOSPC/);
+      expect(existsSync(enospcPath)).toBe(false);
+    } finally {
+      fsHooks.onWriteSync = undefined;
+    }
   });
 });

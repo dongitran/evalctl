@@ -41,10 +41,13 @@ const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
 const AUTHORITY_RE = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/i;
 const HTTP_SCHEME_RE = /^https?:\/\/[^/?#]/i;
 
-function sanitizeFailureReason(reason: string): string {
+const MAX_REASON_CHARS = 240;
+
+/** Collapses control characters, redacts URL credentials before and after truncation, and caps length at 240 chars. */
+export function sanitizeReason(reason: string): string {
   // Redact before truncating so credentials in a long URL are never exposed by cutting off the `@host` suffix.
   const redacted = oneLine(redactUrl(reason));
-  return oneLine(redactUrl(truncate(redacted, 240)));
+  return oneLine(redactUrl(truncate(redacted, MAX_REASON_CHARS)));
 }
 
 /** Strips all trailing `/` characters in linear time. */
@@ -70,13 +73,13 @@ export function normalizeRegistryUrl(raw: string | undefined): NormalizeRegistry
     return { ok: false, reason: "registry URL must not contain credentials, query parameters, or fragments" };
   }
   if (!HTTP_SCHEME_RE.test(text)) {
-    return { ok: false, reason: sanitizeFailureReason(`invalid registry URL ${redactUrl(text)}`) };
+    return { ok: false, reason: sanitizeReason(`invalid registry URL ${text}`) };
   }
   let parsed: URL;
   try {
     parsed = new URL(text);
   } catch {
-    return { ok: false, reason: sanitizeFailureReason(`invalid registry URL ${redactUrl(text)}`) };
+    return { ok: false, reason: sanitizeReason(`invalid registry URL ${text}`) };
   }
   if (parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "") {
     return { ok: false, reason: "registry URL must not contain credentials, query parameters, or fragments" };
@@ -84,23 +87,23 @@ export function normalizeRegistryUrl(raw: string | undefined): NormalizeRegistry
   if (parsed.port !== "") {
     const port = Number(parsed.port);
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      return { ok: false, reason: sanitizeFailureReason(`invalid registry URL port in ${redactUrl(text)}`) };
+      return { ok: false, reason: sanitizeReason(`invalid registry URL port in ${text}`) };
     }
   }
   const rawHost = parsed.hostname.toLowerCase();
   const bareHost = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
   if (bareHost === "") {
-    return { ok: false, reason: sanitizeFailureReason(`invalid registry URL ${redactUrl(text)}`) };
+    return { ok: false, reason: sanitizeReason(`invalid registry URL ${text}`) };
   }
   if (parsed.protocol === "http:") {
     if (!LOOPBACK_HOSTS.has(bareHost)) {
       return {
         ok: false,
-        reason: sanitizeFailureReason(`insecure non-loopback registry URL ${redactUrl(text)} (HTTPS required)`),
+        reason: sanitizeReason(`insecure non-loopback registry URL ${text} (HTTPS required)`),
       };
     }
   } else if (parsed.protocol !== "https:") {
-    return { ok: false, reason: sanitizeFailureReason(`invalid registry URL scheme in ${redactUrl(text)}`) };
+    return { ok: false, reason: sanitizeReason(`invalid registry URL scheme in ${text}`) };
   }
   const path = stripTrailingSlashes(parsed.pathname);
   return { ok: true, url: `${parsed.protocol}//${parsed.host}${path}` };
@@ -406,13 +409,13 @@ export async function fetchLatestVersion(
   options?: FetchLatestOptions,
 ): Promise<LatestVersionResult> {
   const pkg = packageName.trim();
-  if (pkg === "") {
-    return { ok: false, reason: "package name is empty" };
+  if (pkg === "" || pkg === "." || pkg === "..") {
+    return { ok: false, reason: "package name is invalid" };
   }
 
   const normalized = normalizeRegistryUrl(registryUrl);
   if (!normalized.ok) {
-    return { ok: false, reason: sanitizeFailureReason(normalized.reason) };
+    return { ok: false, reason: sanitizeReason(normalized.reason) };
   }
   const baseUrl = normalized.url;
   const encodedPkg = encodeURIComponent(pkg);
@@ -438,7 +441,7 @@ export async function fetchLatestVersion(
     return { ok: false, status: stage1.status, reason: "registry redirected (redirects are refused)" };
   }
   if (stage1.kind === "fatal") {
-    return { ok: false, reason: sanitizeFailureReason(stage1.reason) };
+    return { ok: false, reason: sanitizeReason(stage1.reason) };
   }
   if (stage1.kind === "ok") {
     const rawLatest = Object.hasOwn(stage1.body, "latest") ? stage1.body["latest"] : undefined;
@@ -466,10 +469,10 @@ export async function fetchLatestVersion(
     return { ok: false, status: stage2.status, reason: "registry redirected (redirects are refused)" };
   }
   if (stage2.kind === "fatal") {
-    return { ok: false, reason: sanitizeFailureReason(stage2.reason) };
+    return { ok: false, reason: sanitizeReason(stage2.reason) };
   }
   if (stage2.kind === "http-error") {
-    return { ok: false, status: stage2.status, reason: sanitizeFailureReason(`registry returned HTTP ${stage2.status}`) };
+    return { ok: false, status: stage2.status, reason: sanitizeReason(`registry returned HTTP ${stage2.status}`) };
   }
 
   const distTags = Object.hasOwn(stage2.body, "dist-tags") ? stage2.body["dist-tags"] : undefined;

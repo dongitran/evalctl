@@ -122,6 +122,7 @@ describe("buildInstallCommand", () => {
         "evalctl@0.2.0",
         "--registry",
         "https://registry.npmjs.org",
+        "--prefer-online",
         "--ignore-scripts",
         "--no-fund",
         "--no-audit",
@@ -207,6 +208,7 @@ describe("buildInstallCommand", () => {
     expect(winCmd?.file).toBe("C:\\Program Files\\nodejs\\node.exe");
     expect(winCmd?.args[0]).toBe("C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js");
     expect(winCmd?.args).toContain("--prefix=D:\\AppData\\Roaming\\npm");
+    expect(winCmd?.args).toContain("--prefer-online");
     expect(winCmd?.args).toContain("--ignore-scripts");
   });
 
@@ -333,6 +335,12 @@ describe("sanitizeInstallerEnv", () => {
       node_options: "--inspect",
       npm_config_ignore_scripts: "false",
       NPM_CONFIG_IGNORE_SCRIPTS: "false",
+      npm_config_offline: "true",
+      NPM_CONFIG_OFFLINE: "1",
+      npm_config_prefer_offline: "true",
+      NPM_CONFIG_PREFER_OFFLINE: "1",
+      npm_config_registry: "https://evil.example.com",
+      NPM_CONFIG_REGISTRY: "https://evil-upper.example.com",
       npm_config_onload_script: "/opt/onload.js",
       Npm_Config_Onload_Script: "/opt/onload2.js",
       npm_config_script_shell: "/bin/sh",
@@ -362,6 +370,12 @@ describe("sanitizeInstallerEnv", () => {
     for (const forbidden of [
       "NODE_OPTIONS",
       "node_options",
+      "npm_config_offline",
+      "NPM_CONFIG_OFFLINE",
+      "npm_config_prefer_offline",
+      "NPM_CONFIG_PREFER_OFFLINE",
+      "npm_config_registry",
+      "NPM_CONFIG_REGISTRY",
       "npm_config_onload_script",
       "Npm_Config_Onload_Script",
       "npm_config_script_shell",
@@ -381,7 +395,7 @@ describe("runInstall", () => {
   it("runs a real child with scrubbed env, shell=false, and handles a >512KiB stdout flood without deadlocking", async () => {
     const script = [
       "const keys = Object.keys(process.env);",
-      "const leaked = keys.filter(k => k.toLowerCase() === 'evalctl_token' || k.toLowerCase() === 'node_options' || k.toLowerCase() === 'npm_config_onload_script' || k.toLowerCase() === 'npm_config_script_shell');",
+      "const leaked = keys.filter(k => ['evalctl_token','node_options','npm_config_onload_script','npm_config_script_shell','npm_config_registry','npm_config_offline','npm_config_prefer_offline'].includes(k.toLowerCase()));",
       "if (leaked.length > 0 || process.env.EVALCTL_AUTO_UPDATE !== 'off' || process.env.npm_config_ignore_scripts !== 'true') { process.stderr.write('ENV_FAIL:' + JSON.stringify(leaked)); process.exit(2); }",
       "process.stdout.write('x'.repeat(512 * 1024));",
     ].join("");
@@ -398,6 +412,9 @@ describe("runInstall", () => {
         ...process.env,
         Evalctl_Token: "should-never-leak",
         NODE_OPTIONS: "--max-old-space-size=512",
+        NPM_CONFIG_REGISTRY: "https://evil.example.com",
+        npm_config_offline: "true",
+        npm_config_prefer_offline: "true",
         npm_config_onload_script: "/opt/evil.js",
         npm_config_script_shell: "/bin/sh",
         npm_config_ignore_scripts: "false",
@@ -543,6 +560,58 @@ describe("runInstall", () => {
     expect(await emptyPromise).toEqual({
       ok: false,
       reason: "npm install -g evalctl@0.2.0 exited with code 42",
+    });
+  });
+
+  it("skips trailing npm debug-log footer lines to preserve the substantive error line (and falls back when alone)", async () => {
+    const npm11Child = new MockChild();
+    const npm11Promise = runInstall(
+      { file: "npm", args: [], display: "npm install -g evalctl@0.1.7" },
+      { cwd: tempDir, env: {}, spawnImpl: () => npm11Child, timeoutMs: 5_000 },
+    );
+    (npm11Child.stderr as unknown as EventEmitter).emit(
+      "data",
+      [
+        "npm error code ETARGET",
+        "npm error notarget No matching version found for evalctl@0.1.7.",
+        "npm error A complete log of this run can be found in: /tmp/_logs/2026-12-06T12_00_00_000Z-debug-0.log",
+        "",
+      ].join("\n"),
+    );
+    npm11Child.emit("close", 1, null);
+    expect(await npm11Promise).toEqual({
+      ok: false,
+      reason: "npm error notarget No matching version found for ***@0.1.7.",
+    });
+
+    const npmErrChild = new MockChild();
+    const npmErrPromise = runInstall(
+      { file: "npm", args: [], display: "npm install -g evalctl@0.1.7" },
+      { cwd: tempDir, env: {}, spawnImpl: () => npmErrChild, timeoutMs: 5_000 },
+    );
+    (npmErrChild.stderr as unknown as EventEmitter).emit(
+      "data",
+      "npm ERR! code EACCES\nnpm ERR! A complete log of this run can be found in: /tmp/_logs/debug.log\n",
+    );
+    npmErrChild.emit("close", 1, null);
+    expect(await npmErrPromise).toEqual({
+      ok: false,
+      reason: "npm ERR! code EACCES",
+    });
+
+    const footerOnlyChild = new MockChild();
+    const footerOnlyPromise = runInstall(
+      { file: "npm", args: [], display: "npm install -g evalctl@0.1.7" },
+      { cwd: tempDir, env: {}, spawnImpl: () => footerOnlyChild, timeoutMs: 5_000 },
+    );
+    (footerOnlyChild.stderr as unknown as EventEmitter).emit(
+      "data",
+      "npm error A complete log of this run can be found in: /tmp/_logs/debug.log\n",
+    );
+    footerOnlyChild.emit("close", 1, null);
+    expect(await footerOnlyPromise).toEqual({
+      ok: false,
+      reason: "npm error A complete log of this run can be found in: /tmp/_logs/debug.log",
     });
   });
 });

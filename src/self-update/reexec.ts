@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { accessSync, constants as fsConstants, statSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { tryLstat } from "../fsutil.js";
@@ -79,12 +80,32 @@ export function signalExitCode(signal: NodeJS.Signals): number {
 }
 
 /**
+ * Preflights `execPath` and `entryPath` before invoking native `process.execve`, which aborts Node.js with an
+ * uncatchable `SIGABRT` on `ENOENT`/`EACCES` instead of throwing a JS error.
+ */
+function canUseProcessExecve(execPath: string, entryPath: string): boolean {
+  try {
+    if (!statSync(execPath).isFile()) {
+      return false;
+    }
+    accessSync(execPath, fsConstants.X_OK);
+    if (tryLstat(entryPath)?.isFile() !== true) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Re-executes the newly installed CLI via `process.execve` on POSIX when available, falling back cleanly to a
  * shell-free inherited child process and returning its exit code without calling `process.exit()`.
  */
 export function reexecProcess(request: ReexecRequest, runtime?: ReexecRuntime): Promise<ReexecResult> {
   const platform = runtime?.platform ?? process.platform;
   const env = reexecEnvironment(request.env);
+  const useRealExecve = runtime?.execve === undefined;
   const execveFn =
     runtime?.execve ??
     (typeof process.execve === "function"
@@ -96,7 +117,11 @@ export function reexecProcess(request: ReexecRequest, runtime?: ReexecRuntime): 
         }
       : undefined);
 
-  if (platform !== "win32" && execveFn !== undefined) {
+  if (
+    platform !== "win32" &&
+    execveFn !== undefined &&
+    (!useRealExecve || canUseProcessExecve(request.execPath, request.entryPath))
+  ) {
     try {
       execveFn(request.execPath, [request.execPath, ...request.execArgv, request.entryPath, ...request.args], env);
     } catch {
