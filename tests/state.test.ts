@@ -50,6 +50,9 @@ describe("partIsPending", () => {
   it("settles an unconfirmed part that lost to a competing pipeline", () => {
     expect(partIsPending({ state: "unconfirmed", detail: "competing_pipelines" })).toBe(false);
     expect(partIsPending({ state: "unconfirmed", detail: "other" })).toBe(true);
+    expect(partIsPending({ state: "submitted", detail: "no_job" })).toBe(false);
+    expect(partIsPending({ state: "submitted", detail: "pipeline_gone" })).toBe(false);
+    expect(partIsPending({ state: "submitted", detail: "queued" })).toBe(true);
   });
 });
 

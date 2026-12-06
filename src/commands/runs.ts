@@ -12,6 +12,13 @@ const REQUESTS = "/api/eval-requests";
 const RUNS = "/api/runs";
 const REQUEST_ID = /^[0-9a-f]{32}$/;
 const MAX_TIMER_MS = 2_147_483_647;
+const MAX_POLL_RETRIES = 3;
+const MAX_POLL_BACKOFF_MS = 30_000;
+const DECIMAL_NUMBER = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function defaultWaitSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return sleep(ms, undefined, { signal });
+}
 
 function resolveRunKeys(catalogue: JsonObject, ids: readonly string[], lane: string | undefined): string[] {
   const variants = asArray(catalogue["variants"]).filter(isObject);
@@ -72,6 +79,9 @@ function printRequestView(view: JsonObject): void {
       ])));
     }
   }
+  if (view["overlap"] === true) {
+    out("Note: one or more continuation parts overlap with a newer retry attempt.");
+  }
 }
 
 function secondsOption(ctx: CommandContext, name: string, fallback: number): number {
@@ -79,23 +89,48 @@ function secondsOption(ctx: CommandContext, name: string, fallback: number): num
   if (value === undefined) {
     return fallback;
   }
-  const seconds = Number(value);
-  if (value.trim() === "" || !Number.isFinite(seconds) || !Number.isFinite(seconds * 1000)) {
-    throw new CliError(`--${name} must be a number of seconds.`, { exitCode: EXIT_VALIDATION });
+  const trimmed = value.trim();
+  const seconds = Number(trimmed);
+  if (!DECIMAL_NUMBER.test(trimmed) || !Number.isFinite(seconds) || seconds <= 0 || !Number.isFinite(seconds * 1000)) {
+    throw new CliError(`--${name} must be a positive finite number of seconds.`, { exitCode: EXIT_VALIDATION });
   }
-  return Math.max(0.01, seconds);
+  return seconds;
 }
 
-function integerOption(ctx: CommandContext, name: string, fallback?: number): number | undefined {
+function integerOption(
+  ctx: CommandContext,
+  name: string,
+  options: { min: number; fallback?: number },
+): number | undefined {
   const value = ctx.opt(name);
   if (value === undefined) {
-    return fallback;
+    return options.fallback;
   }
   const integer = Number(value);
-  if (!/^[+-]?\d+$/.test(value) || !Number.isSafeInteger(integer)) {
-    throw new CliError(`--${name} must be an integer.`, { exitCode: EXIT_VALIDATION });
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(integer) || integer < options.min) {
+    const expected = options.min === 1 ? "a positive whole number" : "a non-negative whole number";
+    throw new CliError(`--${name} must be ${expected}.`, { exitCode: EXIT_VALIDATION });
   }
   return integer;
+}
+
+function wrapWaitError(
+  err: unknown,
+  id: string,
+  url: string,
+  preview: JsonObject,
+  request: JsonObject,
+  result: JsonObject | null,
+): unknown {
+  if (!(err instanceof CliError)) {
+    return err;
+  }
+  return new CliError(`Could not check eval request ${id}${url}: ${err.message}. Check status with: evalctl status ${id}`, {
+    exitCode: err.exitCode,
+    payload: { ...err.payload, ok: false, request_id: id, preview, request, result },
+    retryable: err.retryable,
+    retryAfter: err.retryAfter,
+  });
 }
 
 async function waitForRequest(
@@ -105,8 +140,12 @@ async function waitForRequest(
   const abort = new AbortController();
   const interrupt = (): void => abort.abort();
   const isAborted = (): boolean => abort.signal.aborted;
+  const waitSleep = ctx.io.sleepFn ?? defaultWaitSleep;
+  const intervalMs = interval * 1000;
+  const backoffCapMs = Math.max(MAX_POLL_BACKOFF_MS, intervalMs);
   const deadline = performance.now() + timeout * 1000;
   let result: JsonObject | null = null;
+  let retries = 0;
   process.on("SIGINT", interrupt);
   try {
     for (;;) {
@@ -117,16 +156,31 @@ async function waitForRequest(
       const pollDeadline = AbortSignal.timeout(Math.min(Math.ceil(remaining), MAX_TIMER_MS));
       const signal = AbortSignal.any([abort.signal, pollDeadline]);
       try {
-        const { body } = await client.request("GET", `${REQUESTS}/${id}`, { signal });
+        // Polling owns transient retries (including 429) so rate-limited polls are never retry-amplified.
+        const { body } = await client.request("GET", `${REQUESTS}/${id}`, { signal, retryRateLimit: false });
         result = body;
+        retries = 0;
       } catch (err) {
-        if (pollDeadline.aborted && remaining <= MAX_TIMER_MS) {
+        if (isAborted()) {
           break;
         }
-        if (pollDeadline.aborted && !isAborted()) {
+        if (pollDeadline.aborted) {
+          if (remaining <= MAX_TIMER_MS) {
+            break;
+          }
           continue;
         }
-        throw err;
+        if (err instanceof CliError && err.retryable && retries < MAX_POLL_RETRIES) {
+          const retryAfterMs = (err.retryAfter ?? 0) * 1000;
+          const backoffMs = Math.min(backoffCapMs, Math.max(intervalMs * (2 ** retries), retryAfterMs));
+          retries += 1;
+          const sleepMs = Math.min(backoffMs, deadline - performance.now(), MAX_TIMER_MS);
+          if (sleepMs > 0) {
+            await waitSleep(sleepMs, abort.signal);
+          }
+          continue;
+        }
+        throw wrapWaitError(err, id, url, preview, request, result);
       }
       if (isAborted()) {
         break;
@@ -140,9 +194,9 @@ async function waitForRequest(
         }
         return allPassed ? EXIT_OK : EXIT_RUN_FAILED;
       }
-      const delay = Math.min(interval * 1000, deadline - performance.now(), MAX_TIMER_MS);
+      const delay = Math.min(intervalMs, deadline - performance.now(), MAX_TIMER_MS);
       if (delay > 0) {
-        await sleep(delay, undefined, { signal: abort.signal });
+        await waitSleep(delay, abort.signal);
       }
     }
   } catch (err) {
@@ -153,25 +207,31 @@ async function waitForRequest(
     process.removeListener("SIGINT", interrupt);
   }
   if (isAborted()) {
-    const message = `Interrupted while waiting for eval request ${id}${url}. The request continues running on the server.`;
-    if (ctx.global.json) {
-      emitJson({ ok: false, interrupted: true, message, preview, request, result });
-    } else {
-      errOut(message);
-    }
-    return EXIT_RUNTIME;
+    const message =
+      `Interrupted while waiting for eval request ${id}${url}. The request continues running on the server. ` +
+      `Check status with: evalctl status ${id}`;
+    throw new CliError(message, {
+      exitCode: EXIT_RUNTIME,
+      payload: { ok: false, error: "interrupted", interrupted: true, request_id: id, preview, request, result },
+    });
   }
   if (ctx.global.json) {
-    emitJson({ ok: false, timed_out: true, preview, request, result });
+    emitJson({ ok: false, timed_out: true, request_id: id, preview, request, result });
   } else {
-    printRequestView(result ?? { id, revision: preview["revision"], items: preview["items"], parts: preview["parts"] });
-    errOut(`Timed out after ${timeout}s waiting for eval request ${id}.`);
+    if (result !== null) {
+      printRequestView(result);
+    }
+    errOut(`Timed out after ${timeout}s waiting for eval request ${id}${url}. Check status with: evalctl status ${id}`);
   }
   return EXIT_RUN_FAILED;
 }
 
 async function run(ctx: CommandContext): Promise<number> {
-  const ids = splitCsvList([...ctx.positionals, ...ctx.optList("id")]);
+  const idFlags = ctx.optList("id");
+  if (idFlags.length > 0 && splitCsvList(idFlags).length === 0) {
+    throw new CliError("--id must list at least one scenario ID or variant key.", { exitCode: EXIT_VALIDATION });
+  }
+  const ids = splitCsvList([...ctx.positionals, ...idFlags]);
   // Not de-duplicated: a caller named twice must reach the server as it was typed, so it is refused there as well as here.
   const groupFlags = ctx.optList("group");
   const group = groupFlags.flatMap((raw) => raw.split(",").map((part) => part.trim()).filter((part) => part !== ""));
@@ -191,7 +251,18 @@ async function run(ctx: CommandContext): Promise<number> {
     throw new CliError("No readable evaluation channel in scope for this account.", { exitCode: EXIT_AUTH });
   }
   const keys = ids.some((id) => !id.includes(":")) ? resolveRunKeys(catalogue, ids, ctx.opt("lane")) : ids;
-  const groupIds = group.length === 1 && group[0] === "default" ? stringList(asObject(catalogue["group"])["defaults"]) : group;
+  let groupIds = group;
+  if (group.length === 1 && group[0] === "default") {
+    const groupInfo = asObject(catalogue["group"]);
+    groupIds = stringList(groupInfo["defaults"]);
+    const minCallers = typeof groupInfo["min_callers"] === "number" ? groupInfo["min_callers"] : 0;
+    if (minCallers > 0 && groupIds.length < minCallers) {
+      throw new CliError(
+        `The server's default group has ${groupIds.length} scenario(s), fewer than the minimum ${minCallers}. Pass explicit IDs with --group id1,id2.`,
+        { exitCode: EXIT_VALIDATION },
+      );
+    }
+  }
   const { body: preview } = await client.request("POST", `${REQUESTS}/preview`, {
     jsonBody: {
       revision, hub: ctx.flag("hub"), ...(keys.length > 0 ? { keys } : {}), ...(group.length > 0 ? { group: { ids: groupIds } } : {}),
@@ -237,6 +308,9 @@ async function run(ctx: CommandContext): Promise<number> {
   if (!ctx.global.json) {
     const waiting = ctx.flag("wait") ? ". Waiting for completion…" : "";
     out(`Launched eval request ${id}${url}${waiting}`);
+    if (!ctx.flag("wait")) {
+      out(`Check status with: evalctl status ${id}`);
+    }
   }
   if (ctx.flag("wait")) {
     return waitForRequest(ctx, client, id, url, preview, request, interval, timeout);
@@ -250,7 +324,8 @@ async function run(ctx: CommandContext): Promise<number> {
 async function runs(ctx: CommandContext): Promise<number> {
   const query = {
     lane: ctx.opt("lane"), status: ctx.opt("status"), q: ctx.opt("search"),
-    limit: integerOption(ctx, "limit", 20), offset: integerOption(ctx, "offset"),
+    limit: integerOption(ctx, "limit", { min: 1, fallback: 20 }),
+    offset: integerOption(ctx, "offset", { min: 0 }),
   };
   const { body } = await ctx.client().request("GET", RUNS, { query });
   if (ctx.global.json) {
@@ -282,8 +357,9 @@ async function status(ctx: CommandContext): Promise<number> {
     const runInfo = isObject(body["run"]) ? body["run"] : body;
     const summary = asObject(runInfo["summary"]);
     out(`Run ${displayText(runInfo["id"])} (${displayText(runInfo["lane"])}, status=${displayText(runInfo["status"])})`);
+    const errorCount = typeof summary["error"] === "number" && summary["error"] > 0 ? `, error=${summary["error"]}` : "";
     out(`Title ${displayText(runInfo["title"])}  Cases ${displayText(summary["passed"] ?? 0)}/${displayText(summary["total"] ?? 0)} passed ` +
-      `(failed=${displayText(summary["failed"] ?? 0)}, incomplete=${displayText(summary["incomplete"] ?? 0)})`);
+      `(failed=${displayText(summary["failed"] ?? 0)}, incomplete=${displayText(summary["incomplete"] ?? 0)}${errorCount})`);
     const cases = asArray(body["cases"]).filter(isObject);
     if (cases.length > 0) {
       out(formatTable(["CASE_ID", "VERDICT", "DUR_S", "TITLE"], cases.map((item) =>

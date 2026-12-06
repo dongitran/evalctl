@@ -36,6 +36,8 @@ export interface RequestOptions {
   requireAuth?: boolean;
   /** HTTP statuses returned to the caller instead of raised as errors. */
   allowStatuses?: readonly number[];
+  /** Automatically retry HTTP 429 responses carrying a short Retry-After (default true). */
+  retryRateLimit?: boolean;
   signal?: AbortSignal;
 }
 
@@ -79,14 +81,28 @@ export function retryDelayMs(header: string | undefined): number | null {
   return ms > MAX_RETRY_SLEEP_MS ? null : ms;
 }
 
-/** The whole seconds a numeric `Retry-After` asks for, or null; shown to the person when a 429 is not retried. */
+const IMF_FIXDATE = /^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+
+/** Whole seconds a `Retry-After` header asks for (numeric delta-seconds or IMF-fixdate), or null. */
 function retryAfterSeconds(header: string | undefined): number | null {
   const parsed = parseRetryAfter(header);
-  if (parsed === null) {
+  if (parsed !== null) {
+    const seconds = Math.ceil(parsed);
+    return Number.isSafeInteger(seconds) ? seconds : null;
+  }
+  if (header === undefined) {
     return null;
   }
-  const seconds = Math.ceil(parsed);
-  return Number.isSafeInteger(seconds) ? seconds : null;
+  const trimmed = header.trim();
+  if (!IMF_FIXDATE.test(trimmed)) {
+    return null;
+  }
+  const timestamp = Date.parse(trimmed);
+  if (!Number.isFinite(timestamp)) {
+    return null;
+  }
+  const delta = Math.ceil((timestamp - Date.now()) / 1000);
+  return delta > 0 && Number.isSafeInteger(delta) ? delta : null;
 }
 
 /** Whole seconds from a numeric `retry_after` field in an error payload, or null. */
@@ -420,7 +436,7 @@ export class ApiClient {
     for (let retry = 0; ; retry += 1) {
       raw = await this.attempt(method, url, headers, payload, options.signal);
       // Only a rate limit that says how long to wait is worth waiting for: a quota or token cap has no Retry-After.
-      const delay = raw.status === 429 ? retryDelayMs(raw.headers["retry-after"]) : null;
+      const delay = (options.retryRateLimit ?? true) && raw.status === 429 ? retryDelayMs(raw.headers["retry-after"]) : null;
       if (delay === null || retry >= MAX_RATE_LIMIT_RETRIES) {
         break;
       }
@@ -491,10 +507,11 @@ export class ApiClient {
     const errCode = rawError !== undefined ? oneLine(rawError) : `http_${raw.status}`;
     const detail = rawMessage ?? raw.statusText;
     const prefix = raw.status === 409 || raw.status === 428 ? "Conflict HTTP" : "HTTP";
-    const wait =
-      raw.status === 429
-        ? (retryAfterSeconds(raw.headers["retry-after"]) ?? retryAfterFromBody(body["retry_after"]))
-        : null;
+    const retryable = RETRYABLE_HTTP_STATUSES.has(raw.status);
+    const parsedWait = retryable
+      ? (retryAfterSeconds(raw.headers["retry-after"]) ?? retryAfterFromBody(body["retry_after"]))
+      : null;
+    const wait = raw.status === 429 ? parsedWait : null;
     if (raw.status === 429 && wait !== null && body["retry_after"] === undefined) {
       body = { ...body, retry_after: wait };
     }
@@ -510,8 +527,8 @@ export class ApiClient {
     throw new CliError(headline, {
       exitCode: exitCodeForStatus(raw.status),
       payload: body,
-      retryable: RETRYABLE_HTTP_STATUSES.has(raw.status),
-      retryAfter: wait,
+      retryable,
+      retryAfter: parsedWait,
     });
   }
 }

@@ -30,6 +30,9 @@ export function partIsPending(part: Readonly<JsonObject>): boolean {
   if (state === "unconfirmed" && part["detail"] === "competing_pipelines") {
     return false;
   }
+  if (state === "submitted" && (part["detail"] === "no_job" || part["detail"] === "pipeline_gone")) {
+    return false;
+  }
   return typeof state === "string" && PENDING_PART_STATES.has(state);
 }
 

@@ -322,6 +322,27 @@ describe("rate limits", () => {
     const bodyOnlyErr = await failure(new ApiClient(bodyOnlyUrl, "tok_example123").request("GET", "/api/me"));
     expect(bodyOnlyErr.retryAfter).toBe(15);
     expect(bodyOnlyErr.message).toBe("HTTP 429 (rate_limited): Slow down. Try again in 15 s.");
+
+    // 503 captures numeric and IMF-fixdate Retry-After on CliError without altering the message or auto-retrying
+    const futureDate = new Date(Date.now() + 25_000).toUTCString();
+    const { url: unavailableUrl, seen: unavailableSeen } = await serve((_req, res) =>
+      json(res, 503, { error: "unavailable", message: "Busy." }, { "retry-after": futureDate }),
+    );
+    const unavailableErr = await failure(new ApiClient(unavailableUrl, "tok_example123").request("GET", "/api/me"));
+    expect(unavailableSeen).toHaveLength(1);
+    expect(unavailableErr.retryable).toBe(true);
+    expect(unavailableErr.retryAfter).toBeGreaterThanOrEqual(20);
+    expect(unavailableErr.retryAfter).toBeLessThanOrEqual(30);
+    expect(unavailableErr.message).toBe("HTTP 503 (unavailable): Busy.");
+
+    // retryRateLimit: false delegates 429 retries to the caller
+    const { url: noRetryUrl, seen: noRetrySeen } = await serve((_req, res) =>
+      json(res, 429, { error: "rate_limited", message: "Slow down" }, { "retry-after": "1" }),
+    );
+    const noRetryErr = await failure(new ApiClient(noRetryUrl, "tok_example123").request("GET", "/api/me", { retryRateLimit: false }));
+    expect(noRetrySeen).toHaveLength(1);
+    expect(noRetryErr.retryable).toBe(true);
+    expect(noRetryErr.retryAfter).toBe(1);
   });
 });
 

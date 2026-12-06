@@ -20,6 +20,8 @@ export interface RuntimeIO {
   hostname: () => string;
   nodeVersion: string;
   clientOptions?: ApiClientOptions;
+  /** Test seam: how `--wait` sleeps between polls or retries. */
+  sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 export type OptionValue = string | boolean | readonly (string | boolean)[] | undefined;
