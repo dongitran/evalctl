@@ -211,4 +211,30 @@ describe("renderTemplateYaml", () => {
     expect(renderTemplateYaml("id: x\ntitle: T", "alpha", { defaultTwin: "Example Agent" })).toBe("id: alpha\ntitle: T\n");
     expect(renderTemplateYaml("id: x\n\n", "alpha", { defaultTwin: "Example Agent" })).toBe("id: alpha\n\n");
   });
+
+  it("handles +.nan, Unicode non-characters, strict peekScenarioId, document headers and block-scalar titles", () => {
+    expect(yamlScalar("+.nan")).toBe('"+.nan"');
+    expect(yamlScalar("a\ufffeb")).toBe('"a\\ufffeb"');
+    expect(peekScenarioId("\uFEFFid: alpha\n")).toBe("alpha");
+    expect(peekScenarioId("id:alpha\n")).toBeNull();
+    expect(peekScenarioId("id: alpha#foo\n")).toBe("alpha#foo");
+
+    const withHeader = renderTemplateYaml("---\n# header\nid: x\nfamily: qa\n", "alpha", {
+      defaultTwin: "Example Agent",
+      twin: "Beta Agent",
+    });
+    expect(withHeader).toBe("---\n# header\nid: alpha\ntwin: Beta Agent\nfamily: qa\n");
+
+    const withBlockTitle = renderTemplateYaml("id: x\ntitle: |-\n  Line one\n  Line two\nfamily: qa\n", "alpha", {
+      defaultTwin: "Example Agent",
+      title: "Short Title",
+    });
+    expect(withBlockTitle).toBe("id: alpha\ntitle: Short Title\nfamily: qa\n");
+
+    const singleTrailingWs = renderTemplateYaml("id: x\ntitle: T\nopening: 'Hi Example Agent, hi'   \n", "alpha", {
+      defaultTwin: "Example Agent",
+      twin: "Beta Agent",
+    });
+    expect(singleTrailingWs).toContain("opening: Hi Beta Agent, hi   \n");
+  });
 });

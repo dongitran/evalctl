@@ -521,12 +521,82 @@ describe("history, diff and state changes", () => {
     expect(readFileSync(join(sandbox.dir, "beta.yaml"), "utf8")).toBe(EDITED);
   });
 
-  it("rolls back despite unacknowledged warnings, as the server only refuses a hard error", async () => {
+  it("requires warning acknowledgement on rollback and restore when warnings are present", async () => {
     betaEtag();
     fake.state.validationWarnings = [...WARNINGS];
-    const result = await run(["rollback", "beta", "1", "--yes", "--json"], sandbox);
-    expect(result.code).toBe(0);
-    expect(fake.lastRequest("POST", "/api/scenarios/beta/rollback")?.body).toEqual({ rev: 1 });
+    const blocked = await run(["rollback", "beta", "1", "--yes"], sandbox);
+    expect(blocked.code).toBe(2);
+    expect(blocked.stderr).toContain("[WARN-UNACKED] check-title");
+
+    const acked = await run(["rollback", "beta", "1", "--yes", "--ack", "check-title,check-reference", "--json"], sandbox);
+    expect(acked.code).toBe(0);
+    expect(fake.lastRequest("POST", "/api/scenarios/beta/rollback")?.body).toEqual({
+      rev: 1,
+      ack_warnings: ["check-title", "check-reference"],
+    });
+  });
+
+  it("refuses tracked-file cross-scenario push hijack, --create conflicts, and empty --twin", async () => {
+    expect((await run(["pull", "beta"], sandbox)).code).toBe(0);
+    const gammaYaml = BETA.replace("id: beta", "id: gamma");
+    writeFileSync(join(sandbox.dir, "gamma.yaml"), gammaYaml);
+    expect((await run(["push", "gamma.yaml", "--create"], sandbox)).code).toBe(0);
+
+    // Edit beta.yaml's id: to gamma -> push must refuse instead of overwriting gamma!
+    writeFileSync(join(sandbox.dir, "beta.yaml"), gammaYaml);
+    const hijacked = await run(["push", "beta.yaml"], sandbox);
+    expect(hijacked.code).toBe(2);
+    expect(hijacked.stderr).toContain("tracked as scenario 'beta'");
+    expect(hijacked.stderr).toContain("declares id 'gamma'");
+    expect(fake.state.scenarios.get("gamma")?.current_rev).toBe(1);
+
+    const createWithId = await run(["push", "gamma.yaml", "--create", "--id", "other"], sandbox);
+    expect(createWithId.code).toBe(2);
+    expect(createWithId.stderr).toContain("--id cannot be used with --create");
+
+    const createWithEtag = await run(["push", "gamma.yaml", "--create", "--if-match", '"1:x"'], sandbox);
+    expect(createWithEtag.code).toBe(2);
+    expect(createWithEtag.stderr).toContain("--if-match cannot be used with --create");
+
+    const emptyTwin = await run(["new", "fresh-one", "--twin", "   "], sandbox);
+    expect(emptyTwin.code).toBe(2);
+    expect(emptyTwin.stderr).toContain("--twin must not be empty");
+  });
+
+  it("reassures local file is untouched on push conflict, validates remote diff revisions, and rejects Git/state dry-run conflicts", async () => {
+    expect((await run(["pull", "beta"], sandbox)).code).toBe(0);
+    const conflict = await run(["push", "beta.yaml", "--if-match", '"wrong"'], sandbox);
+    expect(conflict.code).toBe(4);
+    expect(conflict.stderr).toContain("was left untouched");
+
+    const badDiff = await run(["diff", "beta", "--from", ""], sandbox);
+    expect(badDiff.code).toBe(2);
+    expect(badDiff.stderr).toContain("A revision must be 'current' or a positive whole number");
+
+    const gitDryArchive = await run(["archive", "alpha", "--dry-run"], sandbox);
+    expect(gitDryArchive.code).toBe(4);
+    expect(gitDryArchive.stderr).toContain("Git-managed");
+
+    const freshDir = join(sandbox.dir, "fresh-dry");
+    mkdirSync(freshDir);
+    const activeDryRestore = await run(["restore", "beta", "--dry-run"], sandbox, { cwd: freshDir });
+    expect(activeDryRestore.code).toBe(4);
+    expect(activeDryRestore.stderr).toContain("already active");
+
+    const gitPull = await run(["pull", "alpha", "--dir", "git-copy"], sandbox);
+    expect(gitPull.code).toBe(0);
+    expect(gitPull.stdout).toContain("evalctl fork alpha <new-id>");
+
+    const badDir = await run(["pull", "beta", "--dir", ""], sandbox);
+    expect(badDir.code).toBe(2);
+    expect(badDir.stderr).toContain("Invalid directory path");
+
+    // Non-silent fallback on opaque 422 without errors/warnings/message
+    fake.state.scripted.set("POST /api/scenarios/validate", { status: 422, body: { error: "opaque_err" } });
+    const opaque = await run(["validate", "beta.yaml"], sandbox);
+    expect(opaque.code).toBe(2);
+    expect(opaque.stderr).toContain("Scenario validation failed (opaque_err).");
+    fake.state.scripted.clear();
   });
 
   it("archives after confirmation, respects conflicts, and restores using acknowledgements", async () => {
@@ -760,8 +830,9 @@ describe("where pull and fork may write", () => {
     expect(viaFolder.stderr).toContain("symbolic link");
     writeFileSync(join(victim, "target.yaml"), "keep");
     link(join(victim, "target.yaml"), "beta.yaml");
-    const viaFile = await run(["pull", "beta", "--force"], sandbox);
+    const viaFile = await run(["pull", "beta"], sandbox);
     expect(viaFile.code).toBe(2);
+    expect(viaFile.stderr).toContain("symbolic link");
     expect(readFileSync(join(victim, "target.yaml"), "utf8")).toBe("keep");
     expect(existsSync(join(victim, "beta.yaml"))).toBe(false);
   });

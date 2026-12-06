@@ -1,11 +1,12 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { ApiClient } from "./client.js";
 import { sameServerOrigin } from "./config.js";
-import { checkOutputPath, O_NOFOLLOW_SAFE, writeFileAtomic } from "./fsutil.js";
+import { checkOutputPath, O_NOFOLLOW_SAFE, O_NONBLOCK_SAFE, writeFileAtomic } from "./fsutil.js";
 import { isObject, nonEmptyString, stringList, utcNowIso, type JsonObject } from "./util.js";
 
 export const SIDECAR_FILENAME = ".evalctl-state.json";
+export const MAX_SIDECAR_BYTES = 4 * 1024 * 1024;
 
 export interface SidecarState {
   version: number;
@@ -34,16 +35,31 @@ export function sidecarPath(dir: string): string {
   return join(dir, SIDECAR_FILENAME);
 }
 
-/** Reads the state file of a directory; a missing, unreadable or malformed file is an empty state. */
+/** Reads the state file of a directory; a missing, unreadable, oversized or malformed file is an empty state. */
 export function loadSidecar(dir: string): SidecarState {
   let data: unknown;
   try {
-    const fd = openSync(sidecarPath(dir), constants.O_RDONLY | O_NOFOLLOW_SAFE);
+    const fd = openSync(sidecarPath(dir), constants.O_RDONLY | O_NOFOLLOW_SAFE | O_NONBLOCK_SAFE);
     try {
-      if (!fstatSync(fd).isFile()) {
+      const stats = fstatSync(fd);
+      if (!stats.isFile() || stats.size > MAX_SIDECAR_BYTES) {
         return emptyState();
       }
-      data = JSON.parse(readFileSync(fd, "utf8").replace(/^\uFEFF/, ""));
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const chunk = Buffer.allocUnsafe(8192);
+      for (;;) {
+        const count = readSync(fd, chunk, 0, chunk.length, null);
+        if (count === 0) {
+          break;
+        }
+        total += count;
+        if (total > MAX_SIDECAR_BYTES) {
+          return emptyState();
+        }
+        chunks.push(Buffer.from(chunk.subarray(0, count)));
+      }
+      data = JSON.parse(Buffer.concat(chunks, total).toString("utf8").replace(/^\uFEFF/, ""));
     } finally {
       closeSync(fd);
     }
@@ -165,15 +181,15 @@ export async function resolveEtagForAction(
     return { etag: explicit, detail: null };
   }
   const entry = loadSidecar(cwd).scenarios[scenarioId];
+  const savedEtag = isObject(entry) ? nonEmptyString(entry["etag"]) : undefined;
   if (
     isObject(entry) &&
-    typeof entry["etag"] === "string" &&
-    entry["etag"] !== "" &&
+    savedEtag !== undefined &&
     typeof entry["server"] === "string" &&
     sameServerOrigin(entry["server"], client.serverUrl)
   ) {
-    return { etag: entry["etag"], detail: null };
+    return { etag: savedEtag, detail: null };
   }
   const { body, headers } = await client.request("GET", `/api/scenarios/${encodeURIComponent(scenarioId)}`);
-  return { etag: nonEmptyString(body["etag"]) ?? headers["etag"] ?? null, detail: body };
+  return { etag: nonEmptyString(body["etag"]) ?? nonEmptyString(headers["etag"]) ?? null, detail: body };
 }

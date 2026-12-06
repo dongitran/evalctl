@@ -107,3 +107,11 @@ it("prints a human summary for --dry-run -o and fails when exported YAML is miss
   expect(missing.code).toBe(1);
   expect(missing.stderr).toContain("missing the exported YAML");
 });
+
+it("rejects empty or invalid --ids values before calling the server", async () => {
+  for (const bad of ["", " , ", "Bad_ID", "meta"]) {
+    const result = await run(["export", "--ids", bad], sandbox);
+    expect(result.code, bad).toBe(2);
+  }
+  expect(fake.requests).toHaveLength(0);
+});

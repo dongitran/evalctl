@@ -33,6 +33,18 @@ export function isScenarioId(value: unknown): value is string {
   return typeof value === "string" && /^[a-z][a-z0-9-]{1,40}$/.test(value) && !RESERVED_SCENARIO_IDS.has(value);
 }
 
+export function requireScenarioId(value: unknown): string {
+  if (typeof value === "string" && isReservedScenarioId(value)) {
+    throw new CliError(`'${value}' is a reserved name and cannot be a scenario ID.`, { exitCode: EXIT_VALIDATION });
+  }
+  if (!isScenarioId(value)) {
+    throw new CliError("Use a scenario ID of 2–41 lowercase letters, digits or hyphens starting with a letter.", {
+      exitCode: EXIT_VALIDATION,
+    });
+  }
+  return value;
+}
+
 export function isScreenName(value: unknown): value is string {
   return typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,63}\.txt$/.test(value) && !WINDOWS_DEVICE_NAME.test(value);
 }

@@ -1,12 +1,19 @@
 import type { CommandContext, CommandSpec } from "../context.js";
-import { CliError, EXIT_OK } from "../errors.js";
+import { CliError, EXIT_OK, EXIT_VALIDATION } from "../errors.js";
 import { checkOutputPath, resolveOutputPath, writeFileAtomic } from "../fsutil.js";
 import { displayText, emitJson, out, outRaw } from "../output.js";
 import { splitCsvList } from "../util.js";
-import { originChoices, statusChoices } from "./common.js";
+import { originChoices, requireScenarioId, statusChoices } from "./common.js";
 
 async function exportScenarios(ctx: CommandContext): Promise<number> {
-  const ids = splitCsvList(ctx.optList("ids"));
+  const rawIds = ctx.optList("ids");
+  const ids = splitCsvList(rawIds);
+  if (rawIds.length > 0 && ids.length === 0) {
+    throw new CliError("--ids requires at least one scenario ID.", { exitCode: EXIT_VALIDATION });
+  }
+  for (const id of ids) {
+    requireScenarioId(id);
+  }
   const target = ctx.opt("out");
   const path = target === undefined || target === "-" ? undefined : resolveOutputPath(ctx.io.cwd, target);
   if (path !== undefined) {

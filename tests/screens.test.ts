@@ -178,4 +178,26 @@ describe("Git-managed screens", () => {
     expect(result.stderr).toContain("HTTP 409 (git_read_only)");
     expect(fake.state.screens.has("shared-screen.txt")).toBe(true);
   });
+
+  it("checks authentication before prompting on screen delete and deduplicates identical 422 messages", async () => {
+    const fresh = new Sandbox();
+    try {
+      const unauth = await run(["screen", "delete", "shared-screen.txt", "--server", fake.url], fresh);
+      expect(unauth.code).toBe(3);
+      expect(unauth.stderr).toContain("No API token configured.");
+    } finally {
+      fresh.cleanup();
+    }
+
+    const uploadPath = join(sandbox.dir, "dup.txt");
+    writeFileSync(uploadPath, "Screen text\n");
+    fake.state.scripted.set("PUT /api/screens/dup.txt", {
+      status: 422,
+      body: { errors: [{ code: "screen-budget", message: "Exceeds 60000 chars." }], message: "Exceeds 60000 chars." },
+    });
+    const dedup = await run(["screen", "upload", uploadPath], sandbox);
+    expect(dedup.code).toBe(2);
+    expect(dedup.stderr.match(/Exceeds 60000 chars\./g)).toHaveLength(1);
+    fake.state.scripted.clear();
+  });
 });

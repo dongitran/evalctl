@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ApiClient } from "../src/client.js";
 import {
+  MAX_SIDECAR_BYTES,
   SIDECAR_FILENAME,
   extractScreens,
   loadSidecar,
@@ -11,6 +12,7 @@ import {
   recordScenarioAction,
   resolveEtagForAction,
   saveSidecar,
+  sidecarPath,
   updateSidecar,
 } from "../src/sidecar.js";
 import { startFakeServer, type FakeServer } from "./helpers/fake-server.js";
@@ -206,5 +208,10 @@ describe("resolveEtagForAction", () => {
     expect(result.etag).toMatch(/^"1:[0-9a-f]{64}"$/);
     expect(result.detail).toMatchObject({ id: "beta", current_rev: 1 });
     expect(fake.requests.map((request) => `${request.method} ${request.path}`)).toEqual(["GET /api/scenarios/beta"]);
+  });
+
+  it("ignores an oversized sidecar file without throwing", () => {
+    writeFileSync(sidecarPath(dir), "x".repeat(MAX_SIDECAR_BYTES + 16));
+    expect(loadSidecar(dir)).toEqual({ version: 1, scenarios: {}, files: {} });
   });
 });

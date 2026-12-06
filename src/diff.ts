@@ -119,19 +119,24 @@ export function unifiedDiff(
   groups.push([groupStart, groupEnd]);
 
   let text = `--- ${fromLabel}\n+++ ${toLabel}\n`;
+  let cursor = 0;
+  let fromLine = 0;
+  let toLine = 0;
   for (const [firstChange, lastChange] of groups) {
     const begin = Math.max(0, firstChange - context);
     const end = Math.min(ops.length, lastChange + context + 1);
-    let fromStart = 0;
-    let toStart = 0;
-    for (const op of ops.slice(0, begin)) {
-      fromStart += op.tag === "insert" ? 0 : 1;
-      toStart += op.tag === "delete" ? 0 : 1;
+    while (cursor < begin) {
+      const op = ops[cursor];
+      if (op !== undefined) {
+        fromLine += op.tag === "insert" ? 0 : 1;
+        toLine += op.tag === "delete" ? 0 : 1;
+      }
+      cursor += 1;
     }
     const slice = ops.slice(begin, end);
     const fromLength = slice.filter((op) => op.tag !== "insert").length;
     const toLength = slice.filter((op) => op.tag !== "delete").length;
-    text += `@@ -${formatRange(fromStart, fromLength)} +${formatRange(toStart, toLength)} @@\n`;
+    text += `@@ -${formatRange(fromLine, fromLength)} +${formatRange(toLine, toLength)} @@\n`;
     for (const op of slice) {
       text += renderLine(op.tag === "equal" ? " " : op.tag === "delete" ? "-" : "+", op.line);
     }

@@ -139,8 +139,12 @@ export function describeNonJson(text: string, contentType: string): string {
     kind = "an HTML page";
   } else if (contentType !== "") {
     const mime = contentType.split(";")[0]?.trim() ?? "non-JSON";
-    const article = /^[aeiou]/i.test(mime) ? "an" : "a";
-    kind = `${article} ${mime} body`;
+    if (plain === "" && text.trim() === "") {
+      kind = `an empty ${mime} body`;
+    } else {
+      const article = /^[aeiou]/i.test(mime) ? "an" : "a";
+      kind = `${article} ${mime} body`;
+    }
   } else {
     kind = "a non-JSON body";
   }
@@ -369,15 +373,22 @@ export class ApiClient {
     });
   }
 
-  /** Sends one JSON request and returns the parsed response; non-2xx statuses raise a `CliError` unless allowed. */
-  async request(method: string, path: string, options: RequestOptions = {}): Promise<ApiResponse> {
-    const requireAuth = options.requireAuth ?? true;
-    if (requireAuth && this.token === null) {
+  /** Throws `EXIT_AUTH` (`not_logged_in`) when no token is configured; call before interactive prompts. */
+  assertAuthenticated(): void {
+    if (this.token === null) {
       const hint = this.missingTokenHint === undefined ? "" : ` ${this.missingTokenHint}`;
       throw new CliError(`No API token configured. Run 'login' or set EVALCTL_TOKEN.${hint}`, {
         exitCode: EXIT_AUTH,
         payload: { ok: false, error: "not_logged_in", message: `No API token configured.${hint}` },
       });
+    }
+  }
+
+  /** Sends one JSON request and returns the parsed response; non-2xx statuses raise a `CliError` unless allowed. */
+  async request(method: string, path: string, options: RequestOptions = {}): Promise<ApiResponse> {
+    const requireAuth = options.requireAuth ?? true;
+    if (requireAuth) {
+      this.assertAuthenticated();
     }
     const url = this.buildUrl(path, options.query);
     const headers: Record<string, string> = {
