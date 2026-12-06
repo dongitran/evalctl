@@ -129,7 +129,7 @@ function cmdSkillSync(ctx: CommandContext): Promise<number> {
   const pathApi = ctx.io.platform === "win32" ? win32Path : posixPath;
   const resolvedExplicitDirs = explicitDirs.map((rawDir) => {
     const trimmed = rawDir.trim();
-    return pathApi.isAbsolute(trimmed) ? trimmed : pathApi.resolve(ctx.io.cwd, trimmed);
+    return pathApi.resolve(ctx.io.cwd, trimmed);
   });
 
   const packageDirectory = ctx.io.skillSync?.packageDirectory ?? defaultPackageDirectory();

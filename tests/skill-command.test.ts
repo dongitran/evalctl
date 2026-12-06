@@ -260,6 +260,51 @@ describe("evalctl skill sync", () => {
     expect(existsSync(join(process.cwd(), "rel-skills"))).toBe(false);
   });
 
+  it("resolves Windows drive-less rooted --dir paths against ctx.io.cwd drive while preserving drive-qualified and UNC paths", async () => {
+    let capturedExplicitDirs: readonly string[] | undefined;
+    const res = await runSkillCli(
+      [
+        "skill",
+        "sync",
+        "--dir",
+        "\\skills",
+        "--dir",
+        "/alt-skills",
+        "--dir",
+        "C:\\other\\skills",
+        "--dir",
+        "\\\\srv\\share\\skills",
+        "--json",
+      ],
+      {
+        platform: "win32",
+        cwd: "D:\\workspace\\repo",
+        skillSync: baseSkillOverrides({
+          syncImpl: (opts) => {
+            capturedExplicitDirs = opts.explicitDirs;
+            return {
+              ok: true,
+              version: opts.version,
+              sourcePath: "D:\\pkg\\skills\\evalctl\\SKILL.md",
+              sha256: SAMPLE_SKILL_SHA,
+              dryRun: opts.dryRun === true,
+              results: [],
+            };
+          },
+        }),
+      },
+    );
+
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe("");
+    expect(capturedExplicitDirs).toEqual([
+      "D:\\skills",
+      "D:\\alt-skills",
+      "C:\\other\\skills",
+      "\\\\srv\\share\\skills",
+    ]);
+  });
+
   it("still runs manual skill sync (default and --dir) when EVALCTL_SKILL_SYNC=off and CI=1 are set", async () => {
     mkdirSync(join(homeDir, ".agents"), { recursive: true });
     const explicitDir = join(tempDir, "manual-ci-explicit");

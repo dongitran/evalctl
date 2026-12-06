@@ -139,6 +139,9 @@ describe("findManifestProblems", () => {
     expect(findManifestProblems(manifest({ scripts: { postinstall: "node bin/postinstall.mjs && evil" } }))).toEqual([
       'the package runs an unexpected postinstall script: "node bin/postinstall.mjs && evil"',
     ]);
+    expect(findManifestProblems(manifest({ scripts: { postinstall: "node bin/postinstall.mjs " } }))).toEqual([
+      'the package runs an unexpected postinstall script: "node bin/postinstall.mjs "',
+    ]);
     expect(findManifestProblems(manifest({ scripts: { postinstall: "" } }))).toEqual([
       'the package runs an unexpected postinstall script: ""',
     ]);

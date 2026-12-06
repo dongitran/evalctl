@@ -113,7 +113,7 @@ Automatic pre-command checks are skipped when:
 
 - `EVALCTL_AUTO_UPDATE=off` or `NO_UPDATE_NOTIFIER` is set
 - Running in CI (`CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `TF_BUILD`, `JENKINS_URL`, `CIRCLECI`) or tests (`NODE_ENV=test`, `VITEST`)
-- `--dry-run`, `--version`, `--help`, or auth/update commands (`login`, `logout`, `tokens revoke`, `tokens revoke-all`, `self-update`) run
+- `--dry-run`, `--version`, `--help`, or auth/update/skill commands (`login`, `logout`, `tokens revoke`, `tokens revoke-all`, `self-update`, `skill sync`) run
 
 Update cache lives at `$XDG_CONFIG_HOME/evalctl/update-state.json` or `~/.config/evalctl/update-state.json` (`%APPDATA%\evalctl\update-state.json` on Windows), with sibling lock files (`update.lock`, `update.lock.reap`) in that directory, written with mode `0600` in a `0700` directory (`EVALCTL_CONFIG` does not relocate update state). Registry lookup uses `EVALCTL_NPM_REGISTRY`, then `registry=` in `$HOME/.npmrc`, defaulting to `https://registry.npmjs.org`.
 
@@ -147,13 +147,13 @@ The client sends saved tokens only to the server origin that issued them and ref
 | 4 | Revision conflict, missing ETag, or another resource conflict |
 | 5 | Evaluation failed or the wait timed out |
 
-Server responses map to these codes by HTTP status: 401 and 403 give 3; 409 and 428 give 4; 400 and 422 give 2; every other failure, including 429 and 5xx, gives 1. A `429` with a short `Retry-After` is retried a few times first; a longer wait is reported at once with the number of seconds. A missing server address counts as an authentication problem (3), because nothing can be signed in without one. Under `--json`, CLI and HTTP errors emit `{ ok: false, error, message, exit_code }`, while structured-result commands (`doctor`, validation 422 responses, and `run` preview/wait outcomes) emit their command-specific JSON documents alongside the non-zero exit code.
+Server responses map to these codes by HTTP status: 401 and 403 give 3; 409 and 428 give 4; 400 and 422 give 2; every other failure, including 429 and 5xx, gives 1. A `429` with a short `Retry-After` is retried a few times first; a longer wait is reported at once with the number of seconds. A missing server address counts as an authentication problem (3), because nothing can be signed in without one. Under `--json`, CLI and HTTP errors emit `{ ok: false, error, message, exit_code }`, while structured-result commands (`doctor`, `self-update`, `skill sync`, validation 422 responses, and `run` preview/wait outcomes) emit their command-specific JSON documents alongside the non-zero exit code.
 
 ## Agent skill
 
 An Agent Skills guide for automated coding agents using `evalctl` lives at [skills/evalctl/SKILL.md](skills/evalctl/SKILL.md) and ships inside the published npm package.
 
-For global installations, `evalctl` automatically syncs the bundled `skills/evalctl/SKILL.md` on install (`postinstall`), after automatic or manual `self-update`, and on cached global CLI runs into the global skill directories of already-installed coding agents on Linux, macOS, WSL (`$HOME` only), and Windows. Syncing writes into an agent's global skill directory only when that agent's global configuration root already exists (never creating folders for uninstalled tools), preserves existing per-skill symbolic links, skips automatically in CI, tests, `sudo` root sessions, local checkouts, and ephemeral runner caches (`npx`, `dlx`, `bunx`), and never fails an install or update.
+For global installations, `evalctl` automatically syncs the bundled `skills/evalctl/SKILL.md` on install (`postinstall`), after automatic or manual `self-update`, and on cached global CLI runs (storing cache state in `skill-sync-state.json` beside `update-state.json`) into the global skill directories of already-installed coding agents on Linux, macOS, WSL (`$HOME` only), and Windows. Syncing writes into an agent's global skill directory only when that agent's global configuration root already exists (never creating folders for uninstalled tools), preserves existing per-skill symbolic links, skips automatically in CI, tests, `sudo` root sessions, local checkouts, and ephemeral runner caches (`npx`, `dlx`, `bunx`) — with cached runtime sync also skipping `--dry-run`, `self-update`, and `skill sync` — and never fails an install or update.
 
 Preview or run synchronization manually, or disable automatic syncing:
 

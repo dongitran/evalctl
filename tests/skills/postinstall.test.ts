@@ -170,10 +170,10 @@ function tryCreateDirSymlink(target: string, linkPath: string): boolean {
 }
 
 function minimalChildEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
+  const systemRoot = process.env["SystemRoot"] ?? process.env["SYSTEMROOT"];
   return {
     ...(process.env["PATH"] === undefined ? {} : { PATH: process.env["PATH"] }),
-    ...(process.env["SystemRoot"] === undefined ? {} : { SystemRoot: process.env["SystemRoot"] }),
-    ...(process.env["SYSTEMROOT"] === undefined ? {} : { SYSTEMROOT: process.env["SYSTEMROOT"] }),
+    ...(systemRoot === undefined ? {} : { SystemRoot: systemRoot }),
     ...extra,
   };
 }
@@ -884,7 +884,7 @@ describe("maybeAutoSyncSkills and runCli runtime integration", () => {
     expect(readSkillSyncState(fixture.statePath)?.sha256).toBe(SKILL_V2_SHA);
   });
 
-  it("skips on dry-run, skill sync, opt-out, CI/test, sudo root, local/npx, and unwritable/symlinked stateDir", () => {
+  it("skips on dry-run, skill sync, self-update, opt-out, CI/test, sudo root, local/npx, and unwritable/symlinked stateDir", () => {
     const fixture = createGlobalFixture(join(tempDir, "runtime-skips"), {
       version: "0.1.8",
       skillContent: SKILL_V1,
@@ -938,7 +938,15 @@ describe("maybeAutoSyncSkills and runCli runtime integration", () => {
       expect(res.kind).toBe("skipped");
     }
 
+    expect(
+      maybeAutoSyncSkills(
+        { commandPath: "self-update", dryRun: false },
+        makeSkillRuntime(fixture, { syncImpl: countingSync }),
+      ),
+    ).toEqual({ kind: "skipped", reason: "self-update command" });
+
     expect(syncCalls).toBe(0);
+    expect(existsSync(fixture.statePath)).toBe(false);
     expect(existsSync(join(fixture.homeDir, ".agents", "skills", SKILL_DIR_NAME, SKILL_FILENAME))).toBe(false);
 
     // Missing bundled SKILL.md skips cleanly, and unexpected syncImpl errors never throw.
@@ -1089,5 +1097,64 @@ describe("maybeAutoSyncSkills and runCli runtime integration", () => {
       sandbox.cleanup();
       await fake.close();
     }
+  });
+
+  it("skips runtime autoSkillSync during self-update --check --json without writing cache or skill files", async () => {
+    const fixture = createGlobalFixture(join(tempDir, "cli-self-update-check"), {
+      version: "0.1.8",
+      skillContent: SKILL_V1,
+      linkBin: true,
+    });
+    mkdirSync(join(fixture.homeDir, ".agents"), { recursive: true });
+
+    let syncCalls = 0;
+    const stdout = new CaptureStream();
+    const stderr = new CaptureStream();
+    const code = await runCli(["self-update", "--check", "--json"], {
+      stdout,
+      stderr,
+      env: {},
+      platform: process.platform,
+      autoSkillSync: true,
+      selfUpdate: {
+        argv: [fixture.execPath, fixture.binPath, "self-update", "--check", "--json"],
+        execPath: fixture.execPath,
+        execArgv: [],
+        homeDirectory: fixture.homeDir,
+        stateDir: fixture.stateDir,
+        now: () => new Date("2026-12-06T16:00:00Z"),
+        modulePath: "/opt/evalctl-runtime/dist/self-update/run.js",
+        currentVersion: "0.1.8",
+        readNpmrc: () => undefined,
+        notice: () => {},
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ latest: "0.1.8" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        ...(posix
+          ? {}
+          : {
+              realpath: (target: string) =>
+                target === fixture.binPath ? realpathSync(fixture.entryPath) : realpathSync(target),
+            }),
+      },
+      skillSync: makeSkillRuntime(fixture, {
+        currentVersion: "0.1.8",
+        syncImpl: (opts) => {
+          syncCalls += 1;
+          return syncGlobalSkills(opts);
+        },
+      }),
+    });
+
+    expect(code).toBe(0);
+    expect(stderr.text()).toBe("");
+    const parsed = JSON.parse(stdout.text()) as { ok?: boolean; check_only?: boolean };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.check_only).toBe(true);
+    expect(syncCalls).toBe(0);
+    expect(existsSync(fixture.statePath)).toBe(false);
+    expect(existsSync(join(fixture.homeDir, ".agents", "skills", SKILL_DIR_NAME, SKILL_FILENAME))).toBe(false);
   });
 });

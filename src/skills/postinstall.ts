@@ -357,8 +357,8 @@ export function maybeAutoSyncSkills(
       debugLog(runtime.env, runtime.notice, `skipped: ${reason}`);
       return { kind: "skipped", reason };
     }
-    if (options.commandPath === "skill sync") {
-      const reason = "explicit skill sync command";
+    if (options.commandPath === "skill sync" || options.commandPath === "self-update") {
+      const reason = options.commandPath === "skill sync" ? "explicit skill sync command" : "self-update command";
       debugLog(runtime.env, runtime.notice, `skipped: ${reason}`);
       return { kind: "skipped", reason };
     }
