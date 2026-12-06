@@ -94,7 +94,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["scripts/**/*.mjs", "eslint.config.js"],
+    files: ["bin/**/*.mjs", "scripts/**/*.mjs", "eslint.config.js"],
     languageOptions: {
       globals: {
         process: "readonly",

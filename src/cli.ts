@@ -14,6 +14,7 @@ import type {
 import { CliError, EXIT_OK, EXIT_RUNTIME, EXIT_VALIDATION, errorToJson } from "./errors.js";
 import { emitJson, errOut, out, withOutputSinks, type TextSink } from "./output.js";
 import { runSelfUpdate } from "./self-update/run.js";
+import { maybeAutoSyncSkills } from "./skills/postinstall.js";
 import { errorCode, errorMessage, type JsonObject } from "./util.js";
 import { PROGRAM, VERSION } from "./version.js";
 
@@ -324,6 +325,7 @@ async function execute(argv: readonly string[], io: RuntimeIO): Promise<number> 
     if (parsed.positionals.length < min || parsed.positionals.length > max) {
       throw new CliError(`Usage: ${PROGRAM} ${spec.usage}`, { exitCode: EXIT_VALIDATION });
     }
+    let skipRuntimeSkillSync = false;
     if (io.autoUpdate === true) {
       const commandPath = parsed.path.map((step) => step.name).join(" ");
       const updateOutcome = await runSelfUpdate(
@@ -338,6 +340,21 @@ async function execute(argv: readonly string[], io: RuntimeIO): Promise<number> 
       if (updateOutcome.kind === "reexecuted") {
         return updateOutcome.exitCode;
       }
+      if (updateOutcome.kind === "updated") {
+        skipRuntimeSkillSync = true;
+      }
+    }
+    if (io.autoSkillSync === true && !skipRuntimeSkillSync) {
+      const commandPath = parsed.path.map((step) => step.name).join(" ");
+      maybeAutoSyncSkills(
+        { commandPath, dryRun: parsed.global.dryRun },
+        {
+          env: io.env,
+          platform: io.platform,
+          argv: [process.execPath, process.argv[1] ?? "", ...argv],
+          ...io.skillSync,
+        },
+      );
     }
     return await spec.handler(makeContext(parsed, io));
   } catch (err) {
@@ -362,6 +379,7 @@ export async function runCli(argv: readonly string[], overrides: RunOverrides = 
     nodeVersion: process.versions.node,
     ...ioOverrides,
     autoUpdate: overrides.autoUpdate ?? false,
+    autoSkillSync: overrides.autoSkillSync ?? false,
   };
   return withOutputSinks({ stdout: stdout ?? process.stdout, stderr: stderr ?? process.stderr }, () => execute(argv, io));
 }

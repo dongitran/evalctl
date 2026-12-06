@@ -1,6 +1,7 @@
 import type { ApiClient, ApiClientOptions } from "./client.js";
 import type { InputStream } from "./prompt.js";
 import type { SelfUpdateRuntime } from "./self-update/run.js";
+import type { SkillSyncRuntime } from "./skills/postinstall.js";
 import type { JsonObject } from "./util.js";
 
 export interface GlobalOptions {
@@ -27,6 +28,10 @@ export interface RuntimeIO {
   autoUpdate?: boolean;
   /** Test seam: overrides for the self-update runtime. */
   selfUpdate?: Partial<SelfUpdateRuntime>;
+  /** Enables pre-command cached global skill sync; defaults to false unless explicitly enabled. */
+  autoSkillSync?: boolean;
+  /** Test seam: overrides for the skill sync runtime. */
+  skillSync?: Partial<SkillSyncRuntime>;
 }
 
 export type OptionValue = string | boolean | readonly (string | boolean)[] | undefined;

@@ -36,7 +36,14 @@ describe("policy constants", () => {
     expect(REEXEC_MARKER_ENV).toBe("EVALCTL_SELF_UPDATE_REEXEC");
     expect(SELF_UPDATE_COMMAND).toBe("self-update");
     expect(DEFAULT_CHECK_INTERVAL_MINUTES).toBe(60);
-    expect([...EXCLUDED_AUTO_COMMANDS]).toEqual(["self-update", "login", "logout", "tokens revoke", "tokens revoke-all"]);
+    expect([...EXCLUDED_AUTO_COMMANDS]).toEqual([
+      "self-update",
+      "skill sync",
+      "login",
+      "logout",
+      "tokens revoke",
+      "tokens revoke-all",
+    ]);
     expect(CI_ENV_VARS).toEqual(["CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "TF_BUILD", "JENKINS_URL", "CIRCLECI"]);
   });
 });

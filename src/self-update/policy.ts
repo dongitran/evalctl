@@ -9,6 +9,7 @@ export const DEFAULT_CHECK_INTERVAL_MINUTES = 60;
 
 export const EXCLUDED_AUTO_COMMANDS: ReadonlySet<string> = new Set([
   "self-update",
+  "skill sync",
   "login",
   "logout",
   "tokens revoke",
