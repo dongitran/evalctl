@@ -54,7 +54,7 @@ Run `evalctl <command> --help` for the full option list.
 | `new <id> [--template NAME] [--twin TWIN]` | Create local YAML using a template and default twin from the server. Use `--title` to set the title and `--out` to set the output path. Add `--force` to overwrite an existing file. |
 | `pull <id> [--dir DIR] [--out PATH]` | Download YAML and its referenced captures. Save the revision in local state for later updates. |
 | `validate <file> [--id ID] [--ack CODE]` | Check YAML and see any warnings that require acknowledgement before saving. |
-| `push <file> [--id ID] [--create] [--if-match ETAG]` | Save YAML and record the server's revision. Use `--create` for a new scenario. |
+| `push <file> [--create \| --id ID] [--if-match ETAG]` | Save YAML and record the server's revision. Use `--create` for a new scenario (cannot be combined with `--id` or `--if-match`). |
 | `fork <git-id> <new-id> [--file PATH]` | Create an editable copy of a Git-managed scenario. Use `--file` for override YAML and `--no-pull` to skip downloading the copy. |
 | `history <id>` | List server-side revisions and their change summaries. |
 | `diff <id> [--from REV] [--to REV] [--local FILE]` | Compare two server revisions or compare local YAML with the server. With `--local`, pass at most one of `--from` and `--to` (the other side is the file) to pick the server revision: `current` or a positive whole number, default `current`. |
@@ -65,7 +65,7 @@ Run `evalctl <command> --help` for the full option list.
 
 Origin filters accept `git`, `server`, and `all`. Scenario status filters accept `active`, `archived`, and `all`. Relative `--out` paths for `pull` and `fork` resolve inside `--dir` (default: the current directory). Captures go in the `screens/` directory beside the YAML. The words `all`, `concurrent`, `meta`, `export` and `validate` are reserved and cannot be scenario IDs.
 
-`push` refuses to overwrite a scenario that the server manages from Git unless you pass `--if-match` explicitly; use `fork` to get an editable copy. `validate` judges a file against the scenario named by `--id` or recorded for that file name by `pull` on the same server, never against an `id:` typed inside the file.
+`push` refuses to overwrite a scenario that the server manages from Git unless you pass `--if-match` explicitly; use `fork` to get an editable copy. When updating a file tracked in `.evalctl-state.json`, `push` refuses if the file's YAML `id:` was changed to another scenario unless you pass `--id` or `--create`, and leaves the local file untouched on revision conflicts. `validate` judges a file against the scenario named by `--id` or recorded for that file name by `pull` on the same server, never against an `id:` typed inside the file.
 
 Use `--ack CODE` with `validate`, `push`, `fork`, `rollback`, and `restore`. Repeat it or pass a comma-separated list. The `--summary` option records a change summary on server revisions. Edits use an explicit `--if-match` ETag or the one stored by `pull` or a previous successful `push`. Pull after a rollback or restore to sync local YAML with the server.
 
@@ -83,10 +83,10 @@ Use `--ack CODE` with `validate`, `push`, `fork`, `rollback`, and `restore`. Rep
 | Command | What it does |
 | --- | --- |
 | `run [<id\|key>...] [--lane LANE] [--group IDS] [--wait]` | Preview and launch an evaluation. Add selections with `--id`, run several scenarios at once as one test with `--group ID,ID` (repeatable; `--group default` uses the server's default group; an empty list is an error and a duplicate is sent as typed, for the server to refuse), or enable supported screen sharing with `--hub`. |
-| `runs [--lane LANE] [--status STATUS] [-q TEXT]` | List runs. `--lane` accepts `voice`, `text` and `all`; `--status` accepts `passed`, `failed`, `incomplete` and `all`. Page through results with `--limit` (default 20) and `--offset`. |
+| `runs [--lane LANE] [--status STATUS] [-q TEXT]` | List runs. `--lane` accepts `voice`, `text` and `all`; `--status` accepts `passed`, `failed`, `incomplete` and `all`. Page through results with `--limit` (positive integer, default 20) and `--offset` (non-negative integer). |
 | `status <request-id\|run-id>` | Inspect an evaluation request or an individual run and its cases. |
 
-Bare scenario IDs expand to the available lanes. Use `--lane` or a key such as `text:alpha` to pick one. Use `--yes` to confirm launch in scripts: without a terminal, a command that needs confirmation exits with code 1 and tells you to pass `--yes`. With `--wait`, set seconds using `--poll-interval` (default 5) and `--timeout` (default 7200). Ctrl+C ends the wait while the server continues the request.
+Bare scenario IDs expand to the available lanes. Use `--lane` or a key such as `text:alpha` to pick one. Use `--yes` to confirm launch in scripts: without a terminal, a command that needs confirmation exits with code 1 and tells you to pass `--yes`. With `--wait`, set positive finite seconds using `--poll-interval` (default 5) and `--timeout` (default 7200). Polling retries up to 3 consecutive transient errors (408, 429, 5xx, or non-TLS network faults) honoring `Retry-After`, and preserves `request_id` (with an `evalctl status <id>` follow-up) on poll error, timeout, or Ctrl+C while the server continues the request.
 
 ### Global options
 
@@ -127,7 +127,7 @@ The client sends saved tokens only to the server origin that issued them and ref
 | 4 | Revision conflict, missing ETag, or another resource conflict |
 | 5 | Evaluation failed or the wait timed out |
 
-Server responses map to these codes by HTTP status: 401 and 403 give 3; 409 and 428 give 4; 400 and 422 give 2; every other failure, including 429 and 5xx, gives 1. A `429` with a short `Retry-After` is retried a few times first; a longer wait is reported at once with the number of seconds. A missing server address counts as an authentication problem (3), because nothing can be signed in without one. Under `--json`, a failure is a JSON document with `ok: false`, the server's `error` code, a `message`, and the `exit_code`.
+Server responses map to these codes by HTTP status: 401 and 403 give 3; 409 and 428 give 4; 400 and 422 give 2; every other failure, including 429 and 5xx, gives 1. A `429` with a short `Retry-After` is retried a few times first; a longer wait is reported at once with the number of seconds. A missing server address counts as an authentication problem (3), because nothing can be signed in without one. Under `--json`, CLI and HTTP errors emit `{ ok: false, error, message, exit_code }`, while structured-result commands (`doctor`, validation 422 responses, and `run` preview/wait outcomes) emit their command-specific JSON documents alongside the non-zero exit code.
 
 ## Development
 

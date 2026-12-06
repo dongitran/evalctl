@@ -14,7 +14,7 @@ const REQUEST_ID = /^[0-9a-f]{32}$/;
 const MAX_TIMER_MS = 2_147_483_647;
 const MAX_POLL_RETRIES = 3;
 const MAX_POLL_BACKOFF_MS = 30_000;
-const DECIMAL_NUMBER = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+const DECIMAL_NUMBER = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 function defaultWaitSleep(ms: number, signal?: AbortSignal): Promise<void> {
   return sleep(ms, undefined, { signal });
@@ -125,7 +125,8 @@ function wrapWaitError(
   if (!(err instanceof CliError)) {
     return err;
   }
-  return new CliError(`Could not check eval request ${id}${url}: ${err.message}. Check status with: evalctl status ${id}`, {
+  const sep = /[.!?]$/.test(err.message) ? "" : ".";
+  return new CliError(`Could not check eval request ${id}${url}: ${err.message}${sep} Check status with: evalctl status ${id}`, {
     exitCode: err.exitCode,
     payload: { ...err.payload, ok: false, request_id: id, preview, request, result },
     retryable: err.retryable,
@@ -215,13 +216,24 @@ async function waitForRequest(
       payload: { ok: false, error: "interrupted", interrupted: true, request_id: id, preview, request, result },
     });
   }
+  const timeoutMessage = `Timed out after ${timeout}s waiting for eval request ${id}${url}. Check status with: evalctl status ${id}`;
   if (ctx.global.json) {
-    emitJson({ ok: false, timed_out: true, request_id: id, preview, request, result });
+    emitJson({
+      ok: false,
+      error: "timed_out",
+      timed_out: true,
+      request_id: id,
+      message: timeoutMessage,
+      preview,
+      request,
+      result,
+      exit_code: EXIT_RUN_FAILED,
+    });
   } else {
     if (result !== null) {
       printRequestView(result);
     }
-    errOut(`Timed out after ${timeout}s waiting for eval request ${id}${url}. Check status with: evalctl status ${id}`);
+    errOut(timeoutMessage);
   }
   return EXIT_RUN_FAILED;
 }
