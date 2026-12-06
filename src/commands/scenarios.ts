@@ -583,7 +583,11 @@ async function changeState(ctx: CommandContext, action: keyof typeof actionVerbs
     prompt = `${action === "archive" ? "Archive" : "Restore"} scenario '${id}'? [y/N]: `;
   }
   const client = ctx.client();
-  const { etag, detail: resolvedDetail } = await resolveEtagForAction(client, id, ctx.opt("if-match"), ctx.io.cwd);
+  const { etag, detail: fetchedDetail } = await resolveEtagForAction(client, id, ctx.opt("if-match"), ctx.io.cwd);
+  let resolvedDetail = fetchedDetail;
+  if (ctx.global.dryRun && resolvedDetail === null) {
+    ({ body: resolvedDetail } = await client.request("GET", scenarioPath(id)));
+  }
   if (resolvedDetail?.["origin"] === "git") {
     throw gitReadOnly(id);
   }
@@ -665,7 +669,7 @@ export const scenarioCommands: readonly CommandSpec[] = [
   command("show", "Show one scenario", " <id> [--yaml]", 1, show, {
     yaml: { type: "boolean", description: "Print only the canonical YAML" },
   }),
-  command("new", "Scaffold a scenario YAML file from a server template", " <id> [--template T] [--twin TWIN] [--title TEXT]", 1, scaffold, {
+  command("new", "Scaffold a scenario YAML file from a server template", " <id> [--template NAME] [--twin TWIN] [--title TEXT] [--out PATH] [--force]", 1, scaffold, {
     template: { type: "string", placeholder: "NAME", description: "Server template name (default: the first template the server offers)" },
     twin: { type: "string", placeholder: "TWIN", description: "Twin the scenario talks to (default: the server's default twin)" },
     title: { type: "string", placeholder: "TEXT", description: "Scenario title" },
@@ -679,9 +683,9 @@ export const scenarioCommands: readonly CommandSpec[] = [
     id: { type: "string", placeholder: "ID", description: "Existing server scenario being edited" },
     ack,
   }),
-  command("push", "Create or update a server scenario from a local file", " <file> [--id ID] [--create] [--ack CODE]", 1, push, {
+  command("push", "Create or update a server scenario from a local file", " <file> [--create | --id ID] [--if-match ETAG] [--ack CODE] [--summary TEXT]", 1, push, {
     id: { type: "string", placeholder: "ID", description: "Target scenario ID" },
-    create: { type: "boolean", description: "Create a new server scenario" },
+    create: { type: "boolean", description: "Create a new server scenario (cannot be combined with --id or --if-match)" },
     ack, summary, "if-match": ifMatch,
   }),
   command("fork", "Fork a Git-managed scenario into an editable server copy", " <git-id> <new-id> [--file PATH]", 2, fork, {
@@ -695,13 +699,13 @@ export const scenarioCommands: readonly CommandSpec[] = [
     to: { type: "string", placeholder: "REV", description: "Newer revision: a number or 'current'; with --local, the revision to compare (instead of --from)" },
     local: { type: "string", placeholder: "FILE", description: "Compare a local YAML file with one server revision (default: the current one)" },
   }),
-  command("rollback", "Roll a server scenario back to an earlier revision", " <id> <rev>", 2, (ctx) => changeState(ctx, "rollback"), {
+  command("rollback", "Roll a server scenario back to an earlier revision", " <id> <rev> [--if-match ETAG] [--ack CODE] [--summary TEXT] [--yes]", 2, (ctx) => changeState(ctx, "rollback"), {
     summary, ack, "if-match": ifMatch, yes,
   }),
-  command("archive", "Archive a server scenario", " <id>", 1, (ctx) => changeState(ctx, "archive"), {
+  command("archive", "Archive a server scenario", " <id> [--if-match ETAG] [--summary TEXT] [--yes]", 1, (ctx) => changeState(ctx, "archive"), {
     summary, "if-match": ifMatch, yes,
   }),
-  command("restore", "Restore an archived server scenario", " <id>", 1, (ctx) => changeState(ctx, "restore"), {
+  command("restore", "Restore an archived server scenario", " <id> [--if-match ETAG] [--ack CODE] [--summary TEXT] [--yes]", 1, (ctx) => changeState(ctx, "restore"), {
     summary, ack, "if-match": ifMatch, yes,
   }),
 ];

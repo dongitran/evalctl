@@ -158,10 +158,10 @@ async function cmdDoctor(ctx: CommandContext): Promise<number> {
     }
     return err instanceof CliError ? err.exitCode : EXIT_RUNTIME;
   }
-  if (isNonLoopbackHttp(serverUrl)) {
+  const token = resolveToken(cfg, serverUrl, io.env);
+  if (token === null && isNonLoopbackHttp(serverUrl)) {
     errOut(`Warning: server URL uses unencrypted HTTP (${serverUrl}); credentials and API tokens travel in cleartext. Prefer HTTPS.`);
   }
-  const token = resolveToken(cfg, serverUrl, io.env);
   const client = new ApiClient(serverUrl, token, io.clientOptions);
 
   let healthzFailed = false;

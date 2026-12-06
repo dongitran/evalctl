@@ -296,9 +296,12 @@ describe("run", () => {
     expect(waitJsonTimeout.code).toBe(5);
     expect(JSON.parse(waitJsonTimeout.stdout)).toMatchObject({
       ok: false,
+      error: "timed_out",
       timed_out: true,
       request_id: expect.stringMatching(/^[0-9a-f]{32}$/),
+      message: expect.stringContaining("Timed out after 0.05s"),
       result: null,
+      exit_code: 5,
     });
 
     // SIGINT under --json.
@@ -409,9 +412,9 @@ describe("run", () => {
   });
 
   it("rejects non-positive poll-interval/timeout, empty --id, bad --limit/--offset, and insufficient server default group", async () => {
-    for (const bad of ["0", "-5", "NaN", "Infinity", "0x10", ""]) {
-      expect((await run(["run", "alpha", "--wait", `--poll-interval=${bad}`], sandbox)).code, `poll=${bad}`).toBe(2);
-      expect((await run(["run", "alpha", "--wait", `--timeout=${bad}`], sandbox)).code, `timeout=${bad}`).toBe(2);
+    for (const bad of ["0", "-5", "NaN", "Infinity", "0x10", "", `${"1".repeat(50_000)}x`]) {
+      expect((await run(["run", "alpha", "--wait", `--poll-interval=${bad}`], sandbox)).code, `poll=${bad.slice(0, 16)}`).toBe(2);
+      expect((await run(["run", "alpha", "--wait", `--timeout=${bad}`], sandbox)).code, `timeout=${bad.slice(0, 16)}`).toBe(2);
     }
     expect((await run(["run", "--id", ""], sandbox)).code).toBe(2);
     expect((await run(["run", "--group", "alpha,gamma", "--id", " , "], sandbox)).code).toBe(2);

@@ -106,18 +106,24 @@ export function renderTemplateYaml(template: string, scenarioId: string, options
       idLineIndex = result.length;
       result.push(`id: ${yamlScalar(scenarioId)}`);
     } else if (line.startsWith("title:")) {
+      const rest = line.slice("title:".length).trimStart();
+      const isBlockScalar = /^[|>](\d*[+-]?|[+-]?\d*)(?:[ \t]+#.*)?$/.test(rest);
       if (typeof options.title === "string") {
-        const rest = line.slice("title:".length).trimStart();
-        if (/^[|>][+-]?\d*(?:[ \t]+#.*)?$/.test(rest)) {
+        if (isBlockScalar) {
           skippingTitleBlock = true;
         }
         result.push(`title: ${yamlScalar(options.title)}`);
+        if (twinLine !== null && !twinWritten) {
+          result.push(twinLine);
+          twinWritten = true;
+        }
       } else {
         result.push(line);
-      }
-      if (twinLine !== null && !twinWritten) {
-        result.push(twinLine);
-        twinWritten = true;
+        // Never insert `twin:` immediately after a block-scalar header; fallback inserts it cleanly after `id:`.
+        if (!isBlockScalar && twinLine !== null && !twinWritten) {
+          result.push(twinLine);
+          twinWritten = true;
+        }
       }
     } else if (line.startsWith("twin:")) {
       if (twinLine !== null && !twinWritten) {

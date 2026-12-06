@@ -741,6 +741,35 @@ describe("tokens", () => {
       );
     });
 
+    it("emits exactly one cleartext HTTP warning in doctor both with and without a token", async () => {
+      const fetchFn: typeof fetch = (input) => {
+        const path = new URL(String(input)).pathname;
+        if (path === "/healthz") {
+          return Promise.resolve(new Response(JSON.stringify({ status: "ok" }), { status: 200, headers: { "content-type": "application/json" } }));
+        }
+        if (path === "/api/me") {
+          return Promise.resolve(
+            new Response(JSON.stringify({ auth: true, email: EMAIL, scope: { every: true } }), {
+              status: 200, headers: { "content-type": "application/json" },
+            }),
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ can_edit: true, can_run: true, revision: "abcdef01" }), {
+            status: 200, headers: { "content-type": "application/json" },
+          }),
+        );
+      };
+      const unauth = await run(["doctor", "--server", "http://eval.example.com"], sandbox, { clientOptions: { fetchFn } });
+      expect(unauth.stderr.match(/unencrypted HTTP/g)).toHaveLength(1);
+      const authed = await run(["doctor", "--server", "http://eval.example.com"], sandbox, {
+        env: { EVALCTL_TOKEN: "tok_example_env" },
+        clientOptions: { fetchFn },
+      });
+      expect(authed.code).toBe(0);
+      expect(authed.stderr.match(/unencrypted HTTP/g)).toHaveLength(1);
+    });
+
     it("exits 3 for a read-only token and keeps the saved login", async () => {
       await signedIn(["--scope", "read"]);
       const result = await run(["tokens", "revoke-all", "--yes"], sandbox);

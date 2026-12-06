@@ -231,6 +231,12 @@ describe("renderTemplateYaml", () => {
     });
     expect(withBlockTitle).toBe("id: alpha\ntitle: Short Title\nfamily: qa\n");
 
+    const blockTitleWithTwin = renderTemplateYaml("id: x\ntitle: |2-\n  Line one\n  Line two\nfamily: qa\n", "alpha", {
+      defaultTwin: "Example Agent",
+      twin: "Beta Agent",
+    });
+    expect(blockTitleWithTwin).toBe("id: alpha\ntwin: Beta Agent\ntitle: |2-\n  Line one\n  Line two\nfamily: qa\n");
+
     const singleTrailingWs = renderTemplateYaml("id: x\ntitle: T\nopening: 'Hi Example Agent, hi'   \n", "alpha", {
       defaultTwin: "Example Agent",
       twin: "Beta Agent",

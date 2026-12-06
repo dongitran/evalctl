@@ -577,6 +577,15 @@ describe("history, diff and state changes", () => {
     expect(gitDryArchive.code).toBe(4);
     expect(gitDryArchive.stderr).toContain("Git-managed");
 
+    // Even with --if-match or a sidecar already in cwd, --dry-run must check live server state and origin.
+    const gitIfMatchDry = await run(["archive", "alpha", "--if-match", '"1:x"', "--dry-run"], sandbox);
+    expect(gitIfMatchDry.code).toBe(4);
+    expect(gitIfMatchDry.stderr).toContain("Git-managed");
+
+    const activeSidecarDryRestore = await run(["restore", "beta", "--dry-run"], sandbox);
+    expect(activeSidecarDryRestore.code).toBe(4);
+    expect(activeSidecarDryRestore.stderr).toContain("already active");
+
     const freshDir = join(sandbox.dir, "fresh-dry");
     mkdirSync(freshDir);
     const activeDryRestore = await run(["restore", "beta", "--dry-run"], sandbox, { cwd: freshDir });
