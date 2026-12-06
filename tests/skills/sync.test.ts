@@ -751,11 +751,20 @@ describe("syncGlobalSkills", () => {
     });
 
     expect(report.ok).toBe(true);
-    expect(report.results.map((r) => [r.agents, r.status])).toEqual([
-      [["loop-root"], "skipped_unsafe_symlink"],
-      [["loop-nested"], "skipped_unsafe_symlink"],
-      [["loop-skills"], "skipped_unsafe_symlink"],
-    ]);
+    // On POSIX, lstat on a child under a symlink loop throws ELOOP; on Windows, libuv surfaces ENOENT so the
+    // nested candidate is safely treated as missing while direct loop targets still report skipped_unsafe_symlink.
+    expect(report.results.map((r) => [r.agents, r.status])).toEqual(
+      process.platform === "win32"
+        ? [
+            [["loop-root"], "skipped_unsafe_symlink"],
+            [["loop-skills"], "skipped_unsafe_symlink"],
+          ]
+        : [
+            [["loop-root"], "skipped_unsafe_symlink"],
+            [["loop-nested"], "skipped_unsafe_symlink"],
+            [["loop-skills"], "skipped_unsafe_symlink"],
+          ],
+    );
   });
 
   it("preserves leaf evalctl/ directory symlinks and leaf SKILL.md file symlinks untouched", () => {
