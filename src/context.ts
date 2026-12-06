@@ -1,5 +1,6 @@
 import type { ApiClient, ApiClientOptions } from "./client.js";
 import type { InputStream } from "./prompt.js";
+import type { SelfUpdateRuntime } from "./self-update/run.js";
 import type { JsonObject } from "./util.js";
 
 export interface GlobalOptions {
@@ -22,6 +23,10 @@ export interface RuntimeIO {
   clientOptions?: ApiClientOptions;
   /** Test seam: how `--wait` sleeps between polls or retries. */
   sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Enables pre-command automatic self-update; defaults to false unless explicitly enabled. */
+  autoUpdate?: boolean;
+  /** Test seam: overrides for the self-update runtime. */
+  selfUpdate?: Partial<SelfUpdateRuntime>;
 }
 
 export type OptionValue = string | boolean | readonly (string | boolean)[] | undefined;

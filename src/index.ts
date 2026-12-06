@@ -18,4 +18,4 @@ process.stdout.on("error", (err: NodeJS.ErrnoException) => {
 process.on("unhandledRejection", fail);
 process.on("uncaughtException", fail);
 
-process.exitCode = await runCli(process.argv.slice(2));
+process.exitCode = await runCli(process.argv.slice(2), { autoUpdate: true });
