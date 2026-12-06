@@ -3,8 +3,8 @@
  * Release check for the npm package: builds it, packs it, and proves the tarball is what it should be before
  * anyone installs it.
  *
- *  - only package.json, README.md, LICENSE and compiled dist/ files are in the tarball;
- *  - the packed package.json has no runtime dependencies and no install-time scripts;
+ *  - only package.json, README.md, LICENSE, bin/postinstall.mjs, skills/evalctl/SKILL.md and compiled dist/ files are in the tarball;
+ *  - the packed package.json has no runtime dependencies, forbids preinstall/install scripts, and allows postinstall only when set to "node bin/postinstall.mjs";
  *  - the tarball and its unpacked size stay under budget;
  *  - installing the tarball into an empty project (scripts disabled) pulls in nothing but the package itself,
  *    and its `evalctl` binary answers --version and --help.
@@ -25,12 +25,25 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const ALLOWED_PATHS = [/^(?:LICENSE|README\.md|package\.json)$/, /^dist\/(?:[\w-][\w.-]*\/)*[\w-][\w.-]*(?:\.d\.ts|\.js)$/];
-export const REQUIRED_PATHS = ["LICENSE", "README.md", "package.json", "dist/index.js"];
+export const ALLOWED_PATHS = [
+  /^(?:LICENSE|README\.md|package\.json)$/,
+  /^bin\/postinstall\.mjs$/,
+  /^skills\/evalctl\/SKILL\.md$/,
+  /^dist\/(?:[\w-][\w.-]*\/)*[\w-][\w.-]*(?:\.d\.ts|\.js)$/,
+];
+export const REQUIRED_PATHS = [
+  "LICENSE",
+  "README.md",
+  "package.json",
+  "bin/postinstall.mjs",
+  "skills/evalctl/SKILL.md",
+  "dist/index.js",
+];
+export const ALLOWED_POSTINSTALL_SCRIPT = "node bin/postinstall.mjs";
 export const LIMITS = { packedBytes: 512 * 1024, unpackedBytes: 512 * 1024 };
 
 const SMOKE_TIMEOUT_MS = 30_000;
-const INSTALL_SCRIPTS = ["preinstall", "install", "postinstall"];
+const FORBIDDEN_INSTALL_SCRIPTS = ["preinstall", "install"];
 const isWindows = process.platform === "win32";
 
 /** Parse CLI arguments: `{ mode: "full" }`, `{ mode: "pack", outDir }`, or `{ mode: "smoke", tarball }`. */
@@ -95,10 +108,13 @@ export function findManifestProblems(manifest) {
   if (manifest.dependencies !== undefined && Object.keys(manifest.dependencies).length > 0) {
     problems.push(`the package declares runtime dependencies: ${Object.keys(manifest.dependencies).join(", ")}`);
   }
-  for (const name of INSTALL_SCRIPTS) {
+  for (const name of FORBIDDEN_INSTALL_SCRIPTS) {
     if (manifest.scripts?.[name] !== undefined) {
       problems.push(`the package runs a ${name} script on install`);
     }
+  }
+  if (manifest.scripts?.postinstall !== undefined && manifest.scripts.postinstall !== ALLOWED_POSTINSTALL_SCRIPT) {
+    problems.push(`the package runs an unexpected postinstall script: ${JSON.stringify(manifest.scripts.postinstall)}`);
   }
   if (manifest.bin?.evalctl !== "dist/index.js") {
     problems.push(`bin.evalctl must be dist/index.js, found ${JSON.stringify(manifest.bin?.evalctl)}`);

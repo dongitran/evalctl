@@ -45,6 +45,7 @@ Run `evalctl <command> --help` for the full option list.
 | `tokens revoke <token-id>` | Revoke one token by ID. |
 | `tokens revoke-all [--yes]` | Revoke all tokens for the account. |
 | `self-update [--check]` | Check the npm registry for a newer stable release and install it for writable global installs, or inspect availability without modifying state with `--check`. |
+| `skill sync [--dir PATH]` | Sync the bundled `SKILL.md` into existing global coding-agent skill directories. Repeat `--dir PATH` to target specific directories instead of auto-detection; supports `--dry-run` and `--json`. |
 
 ### Scenarios and revisions
 
@@ -132,7 +133,8 @@ The client sends saved tokens only to the server origin that issued them and ref
 | `EVALCTL_AUTO_UPDATE` | Controls automatic pre-command updates: `on` (default), `notify` (warn on standard error only), or `off` (disable automatic checks; manual `self-update` still runs). |
 | `EVALCTL_UPDATE_INTERVAL_MINUTES` | Minutes between cached automatic update checks (default `60`; `0` checks every eligible command; invalid or negative values fall back to `60`). |
 | `EVALCTL_NPM_REGISTRY` | Overrides the npm registry URL for update checks and installs (used before `$HOME/.npmrc` and `https://registry.npmjs.org`; requires HTTPS outside loopback). |
-| `EVALCTL_DEBUG` | When set, an unexpected internal error also prints its stack trace to standard error, and skipped automatic checks or state-write errors log `[self-update]` traces to standard error. |
+| `EVALCTL_SKILL_SYNC` | Controls automatic global skill sync on global installs, updates, and CLI runs: enabled by default; set to `off`, `0`, or `false` (also `no`, `never`, `disabled`) to disable automatic syncing (manual `evalctl skill sync` still runs). |
+| `EVALCTL_DEBUG` | When set, an unexpected internal error also prints its stack trace to standard error, and skipped automatic checks or state-write errors log `[self-update]` or `[skill-sync]` traces to standard error. |
 
 ## Exit codes
 
@@ -149,7 +151,20 @@ Server responses map to these codes by HTTP status: 401 and 403 give 3; 409 and 
 
 ## Agent skill
 
-An Agent Skills guide for automated coding agents using `evalctl` lives at [skills/evalctl/SKILL.md](skills/evalctl/SKILL.md). Install it with:
+An Agent Skills guide for automated coding agents using `evalctl` lives at [skills/evalctl/SKILL.md](skills/evalctl/SKILL.md) and ships inside the published npm package.
+
+For global installations, `evalctl` automatically syncs the bundled `skills/evalctl/SKILL.md` on install (`postinstall`), after automatic or manual `self-update`, and on cached global CLI runs into the global skill directories of already-installed coding agents on Linux, macOS, WSL (`$HOME` only), and Windows. Syncing writes into an agent's global skill directory only when that agent's global configuration root already exists (never creating folders for uninstalled tools), preserves existing per-skill symbolic links, skips automatically in CI, tests, `sudo` root sessions, local checkouts, and ephemeral runner caches (`npx`, `dlx`, `bunx`), and never fails an install or update.
+
+Preview or run synchronization manually, or disable automatic syncing:
+
+```sh
+evalctl skill sync --dry-run
+evalctl skill sync
+evalctl skill sync --dir PATH
+EVALCTL_SKILL_SYNC=off npm i -g evalctl
+```
+
+You can also install the skill directly with:
 
 ```sh
 npx skills add dongitran/evalctl

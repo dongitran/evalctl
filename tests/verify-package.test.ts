@@ -1,9 +1,28 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { ALLOWED_PATHS, LIMITS, REQUIRED_PATHS, findManifestProblems, findPackProblems, parseArguments } from "../scripts/verify-package.mjs";
+import {
+  ALLOWED_PATHS,
+  ALLOWED_POSTINSTALL_SCRIPT,
+  LIMITS,
+  REQUIRED_PATHS,
+  findManifestProblems,
+  findPackProblems,
+  parseArguments,
+} from "../scripts/verify-package.mjs";
 
-const GOOD_FILES = ["LICENSE", "README.md", "package.json", "dist/index.js", "dist/index.d.ts", "dist/cli.js", "dist/commands/auth.js", "dist/commands/auth.d.ts"];
+const GOOD_FILES = [
+  "LICENSE",
+  "README.md",
+  "package.json",
+  "bin/postinstall.mjs",
+  "skills/evalctl/SKILL.md",
+  "dist/index.js",
+  "dist/index.d.ts",
+  "dist/cli.js",
+  "dist/commands/auth.js",
+  "dist/commands/auth.d.ts",
+];
 
 const pack = (files: string[] = GOOD_FILES, extra: Record<string, number> = {}): { files: Array<{ path: string }>; size: number; unpackedSize: number } => ({
   files: files.map((path) => ({ path })),
@@ -13,13 +32,20 @@ const pack = (files: string[] = GOOD_FILES, extra: Record<string, number> = {}):
 });
 
 describe("findPackProblems", () => {
-  it("accepts a package of the compiled files, the manifest, the readme and the licence", () => {
+  it("accepts a package of the compiled files, postinstall shim, bundled skill, manifest, readme and licence", () => {
     expect(findPackProblems(pack())).toEqual([]);
   });
 
   it("states the limits it enforces", () => {
     expect(LIMITS).toEqual({ packedBytes: 512 * 1024, unpackedBytes: 512 * 1024 });
-    expect(REQUIRED_PATHS).toEqual(["LICENSE", "README.md", "package.json", "dist/index.js"]);
+    expect(REQUIRED_PATHS).toEqual([
+      "LICENSE",
+      "README.md",
+      "package.json",
+      "bin/postinstall.mjs",
+      "skills/evalctl/SKILL.md",
+      "dist/index.js",
+    ]);
   });
 
   it.each([
@@ -38,7 +64,9 @@ describe("findPackProblems", () => {
     "dist/sub/.hidden/x.js",
     "dist/readme.txt",
     "CONTRIBUTING.md",
-    "skills/evalctl/SKILL.md",
+    "skills/evalctl/other.md",
+    "skills/other/SKILL.md",
+    "bin/other.mjs",
   ])("flags %s as something that should not ship", (path) => {
     expect(findPackProblems(pack([...GOOD_FILES, path]))).toEqual([`unexpected file in the package: ${path}`]);
   });
@@ -51,7 +79,13 @@ describe("findPackProblems", () => {
 
   it("names every required file that is missing", () => {
     const problems = findPackProblems(pack(["package.json", "dist/cli.js"]));
-    expect(problems).toEqual(["missing from the package: LICENSE", "missing from the package: README.md", "missing from the package: dist/index.js"]);
+    expect(problems).toEqual([
+      "missing from the package: LICENSE",
+      "missing from the package: README.md",
+      "missing from the package: bin/postinstall.mjs",
+      "missing from the package: skills/evalctl/SKILL.md",
+      "missing from the package: dist/index.js",
+    ]);
   });
 
   it("holds the packed and the unpacked size to their budgets, allowing exactly the budget", () => {
@@ -70,7 +104,7 @@ describe("findPackProblems", () => {
 
   it("reports several problems together", () => {
     const problems = findPackProblems(pack(["src/x.ts", "package.json"], { size: LIMITS.packedBytes + 5 }));
-    expect(problems).toHaveLength(5);
+    expect(problems).toHaveLength(7);
   });
 });
 
@@ -93,8 +127,21 @@ describe("findManifestProblems", () => {
     ]);
   });
 
-  it.each(["preinstall", "install", "postinstall"])("flags a %s script", (name) => {
+  it.each(["preinstall", "install"])("flags a %s script", (name) => {
     expect(findManifestProblems(manifest({ scripts: { [name]: "node x.js" } }))).toEqual([`the package runs a ${name} script on install`]);
+  });
+
+  it("allows the exact bundled postinstall script and flags any other postinstall script", () => {
+    expect(findManifestProblems(manifest({ scripts: { postinstall: ALLOWED_POSTINSTALL_SCRIPT } }))).toEqual([]);
+    expect(findManifestProblems(manifest({ scripts: { postinstall: "node x.js" } }))).toEqual([
+      'the package runs an unexpected postinstall script: "node x.js"',
+    ]);
+    expect(findManifestProblems(manifest({ scripts: { postinstall: "node bin/postinstall.mjs && evil" } }))).toEqual([
+      'the package runs an unexpected postinstall script: "node bin/postinstall.mjs && evil"',
+    ]);
+    expect(findManifestProblems(manifest({ scripts: { postinstall: "" } }))).toEqual([
+      'the package runs an unexpected postinstall script: ""',
+    ]);
   });
 
   it("allows scripts that run only when building or publishing", () => {
@@ -122,14 +169,15 @@ describe("this package's own manifest", () => {
     expect(manifest).not.toHaveProperty("bundledDependencies");
   });
 
-  it("ships only the compiled output, the readme and the licence", () => {
-    expect(manifest["files"]).toEqual(["dist", "README.md", "LICENSE"]);
+  it("ships only the compiled output, postinstall shim, bundled skill, readme and licence", () => {
+    expect(manifest["files"]).toEqual(["dist", "bin/postinstall.mjs", "skills/evalctl/SKILL.md", "README.md", "LICENSE"]);
     expect(manifest["type"]).toBe("module");
     expect(manifest["engines"]).toEqual({ node: ">=22" });
   });
 
-  it("builds before it is packed, and runs the checks before publishing", () => {
+  it("builds before it is packed, exposes the allowlisted postinstall hook, and runs the checks before publishing", () => {
     const scripts = manifest["scripts"] as Record<string, string>;
+    expect(scripts["postinstall"]).toBe(ALLOWED_POSTINSTALL_SCRIPT);
     expect(scripts["prepack"]).toBe("npm run build");
     for (const step of ["typecheck", "lint", "neutrality", "test:ci"]) {
       expect(scripts["prepublishOnly"]).toContain(`npm run ${step}`);
