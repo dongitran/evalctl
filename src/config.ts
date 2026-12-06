@@ -21,7 +21,7 @@ export type ServerOrigin = readonly [scheme: string, host: string, port: number]
  * in front of its last `@` goes (after a scheme, extra slashes or white space), whether or not a scheme was typed
  * (`user:secret@host`, `https:///user:secret@host`). A path that happens to hold an `@` is hidden too, which is the safe side.
  */
-function redactUrl(raw: string): string {
+export function redactUrl(raw: string): string {
   return raw.replace(/(^|[a-z][a-z0-9+.-]*:\/\/+|\/+|\s)[^\s?#]*@/gi, "$1***@");
 }
 
