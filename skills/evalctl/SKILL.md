@@ -1,6 +1,6 @@
 ---
 name: evalctl
-description: Use when authenticating, running diagnostics, authoring, validating, diffing, or exporting evaluation scenario YAML files, managing screen captures, launching or monitoring evaluation runs, troubleshooting ETag or validation conflicts, or managing API tokens with the evalctl CLI.
+description: Use when authenticating, running diagnostics, authoring, validating, diffing, or exporting evaluation scenario YAML files, managing screen captures, launching or monitoring evaluation runs, troubleshooting ETag or validation conflicts, managing API tokens, or checking/applying evalctl CLI updates.
 ---
 
 # evalctl
@@ -20,6 +20,10 @@ Zero-dependency Node.js (>=22) CLI for authoring evaluation scenarios, managing 
    - HTTP redirects are refused. Plain `http://` outside loopback (`127.0.0.1`, `localhost`, `::1`) warns that credentials travel in cleartext.
    - Config files, config directories, and output targets must not be symbolic links, and relative output paths cannot escape their target directory via `..`.
 6. **Global options work before or after any command or subcommand:** `--server URL`, `--config PATH`, `--json`, `--dry-run`, `-V`/`--version`, `-h`/`--help` (or `evalctl help [command]`). Run `evalctl <command> --help` for exhaustive flag details.
+7. **Account for automatic CLI updates.** Writable global installs (`npm`, `pnpm`, `yarn`, `bun`, `volta` on default registry) check every 60 minutes (state in `~/.config/evalctl/update-state.json`, unaffected by `EVALCTL_CONFIG`), install newer stable releases with `--ignore-scripts`, and re-exec once (`EVALCTL_SELF_UPDATE_REEXEC=1`); notices go to stderr so `--json` stdout stays pure.
+   - Pre-command checks skip automatically on `CI`, `NO_UPDATE_NOTIFIER`, `NODE_ENV=test`, `--dry-run`, `--version`/`--help`, `login`/`logout`/`tokens revoke*`/`self-update`, `local`/`npx` runs, or `EVALCTL_AUTO_UPDATE=off` (`notify` warns on stderr only).
+   - Override interval with `EVALCTL_UPDATE_INTERVAL_MINUTES` (`0` checks every command) and registry with `EVALCTL_NPM_REGISTRY` (HTTPS outside loopback; precedence: env > `$HOME/.npmrc` > `https://registry.npmjs.org`; `npm_config_registry` is ignored).
+   - Inspect status without mutating state via `evalctl self-update --check --json`, or update manually with `evalctl self-update --json` (failed checks back off 15m; failed installs back off 24h per version).
 
 ## Preflight & Authentication
 
@@ -53,6 +57,7 @@ printf '%s\n' "$EVAL_PASSWORD" | evalctl login \
 | | `logout` | `--local` (skip server revocation; no-op if `EVALCTL_TOKEN` is set or origin differs) |
 | | `tokens list`, `tokens revoke <id>`, `tokens revoke-all` | `revoke <id\|current>` clears saved login when revoking current saved token; `revoke-all --yes` |
 | | `whoami` / `doctor` / `twins` | Diagnostics, scope/permissions, and valid twins/families/lanes/voices |
+| | `self-update [--check]` | Check registry for a newer stable release and install for global installs (`--check` / `--dry-run` inspect only) |
 | **Scenarios** | `list` | `--origin git\|server\|all`, `--status active\|archived\|all`, `--twin`, `--family`, `--tag`, `-q/--search` |
 | | `show <id>` | `--yaml` prints canonical YAML only (ignored under `--json`, where YAML is in `yaml_text`) |
 | | `new <id>` | `--template NAME`, `--twin TWIN`, `--title TEXT`, `--out PATH`, `--force` |
@@ -192,7 +197,8 @@ Always check the **process exit code first**, not `json.ok`: several commands (`
 | `run --dry-run` / blocked | Allowed (`0`): `{ ok: true, dry_run: true, can_run: true, preview }`; blocked (`3`/`1`): `{ ok: false, can_run: false, run_blocked, preview }` |
 | `run` (launched / `--wait`) | No wait (`0`): `{ ok: true, preview, request }`; settled (`0`/`5`): `{ ok, preview, request, result }`; timeout (`5`) / `SIGINT` (`1`) / poll error (`1`/`3`): `{ ok: false, error, timed_out?\|interrupted?, request_id, message, preview, request, result, exit_code }`. Use `request.id` (always present once launched). |
 | `status <id>` | Request: `{ id, revision, place, items: [{ key, state, verdict, ci, reason, report: { run } \| null }], parts, overlap? }`; run: `{ run: { id, lane, status, summary }, cases: [{ id, verdict, duration_s, title }] }` |
-| CLI / HTTP errors | `{ ok: false, error, message, exit_code, ...server_fields }` (set `EVALCTL_DEBUG=1` for internal stack traces on stderr) |
+| `self-update [--check]` | `{ ok, package, installed, latest, update_available, check_only, dry_run?, policy, install: { kind, package_directory, prefix, writable, detail }, registry, registry_error?, check_error?, state_path, manual_command, outcome }` |
+| CLI / HTTP errors | `{ ok: false, error, message, exit_code, ...server_fields }` (set `EVALCTL_DEBUG=1` for internal stack traces and `[self-update]` traces on stderr) |
 
 ## Subtle Traps & Edge Cases
 
@@ -205,3 +211,4 @@ Always check the **process exit code first**, not `json.ok`: several commands (`
 | `run --lane` & `--group` | `--lane` filters bare IDs only (qualified `lane:id` keys stay intact). `--group` is not deduplicated client-side (duplicates go to server `422`), and `--group default` only expands defaults when sole value. | Use qualified keys or `--lane` for bare IDs; pass unique voice scenario IDs in `--group`. |
 | `diff --local` & Git | With `--local`, `--from`/`--to` are mutually exclusive and both select the server rev; diff is always `server -> local`. `diff <git-id> --local` works against `current`, whereas remote `diff` and `history` fail on Git scenarios (`4`). | Read `+` as local additions and `-` as server lines regardless of `--from` vs `--to`. |
 | Token scope & `login` | `tokens revoke <id>` and `revoke-all` require `read_write`; `logout` and `tokens revoke current` work on `read` tokens. `login --password-stdin` always requires `--email` (even on a TTY). | Pair `--password-stdin` with `--email`; use `logout` or `tokens revoke current` for `read` tokens. |
+| `self-update` vs auto-update | Explicit `evalctl self-update` bypasses `EVALCTL_AUTO_UPDATE=off`, `CI`, and cache timers (but still skips `local`/`npx` and notifies on read-only prefixes or `volta` with custom registry). | Pass `--check` for non-mutating inspection; set `EVALCTL_AUTO_UPDATE=off` only to suppress pre-command checks. |
