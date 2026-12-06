@@ -9,14 +9,20 @@
  *  - installing the tarball into an empty project (scripts disabled) pulls in nothing but the package itself,
  *    and its `evalctl` binary answers --version and --help.
  *
- * The SHA-512 of the tarball is printed so a published artifact can be compared against it. The tarball and the
- * scratch project live in a temporary directory that is always removed.
+ * Usage:
+ *   node scripts/verify-package.mjs
+ *   node scripts/verify-package.mjs --out-dir <dir>
+ *   node scripts/verify-package.mjs --smoke <tarball>
+ *
+ * With --out-dir, builds, packs, checks contents/manifest/integrity, writes filename/integrity/name/version
+ * to GITHUB_OUTPUT when set, and keeps the verified tarball in <dir>. With --smoke, installs an existing
+ * tarball into a temporary scratch project and runs --version and --help.
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const ALLOWED_PATHS = [/^(?:LICENSE|README\.md|package\.json)$/, /^dist\/(?:[\w-][\w.-]*\/)*[\w-][\w.-]*(?:\.d\.ts|\.js)$/];
@@ -26,6 +32,39 @@ export const LIMITS = { packedBytes: 512 * 1024, unpackedBytes: 512 * 1024 };
 const SMOKE_TIMEOUT_MS = 30_000;
 const INSTALL_SCRIPTS = ["preinstall", "install", "postinstall"];
 const isWindows = process.platform === "win32";
+
+/** Parse CLI arguments: `{ mode: "full" }`, `{ mode: "pack", outDir }`, or `{ mode: "smoke", tarball }`. */
+export function parseArguments(argv) {
+  let outDir = null;
+  let smokeTarball = null;
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "--out-dir" || arg === "--smoke") {
+      const value = argv[index + 1];
+      if (!value || value.startsWith("-")) {
+        throw new Error(arg === "--out-dir" ? "--out-dir needs a directory" : "--smoke needs a tarball");
+      }
+      if (arg === "--out-dir") {
+        outDir = resolve(value);
+      } else {
+        smokeTarball = resolve(value);
+      }
+      index += 1;
+    } else {
+      throw new Error(`unknown argument: ${arg}`);
+    }
+  }
+  if (outDir !== null && smokeTarball !== null) {
+    throw new Error("use either --out-dir or --smoke, not both");
+  }
+  if (outDir !== null) {
+    return { mode: "pack", outDir };
+  }
+  if (smokeTarball !== null) {
+    return { mode: "smoke", tarball: smokeTarball };
+  }
+  return { mode: "full" };
+}
 
 /** Problems with an `npm pack --json` entry: stray or missing files and blown size budgets. */
 export function findPackProblems(pack, limits = LIMITS) {
@@ -83,7 +122,7 @@ function smokeEnv() {
   return env;
 }
 
-function smokeTest(tarballPath, projectDir, version) {
+function smokeTest(tarballPath, projectDir, expectedVersion) {
   const problems = [];
   mkdirSync(projectDir);
   writeFileSync(join(projectDir, "package.json"), JSON.stringify({ name: "verify-package-scratch", private: true }));
@@ -98,12 +137,26 @@ function smokeTest(tarballPath, projectDir, version) {
     problems.push(`installing the tarball pulled in more than the package itself: ${installed.join(", ")}`);
   }
 
+  let version = expectedVersion;
+  if (version === undefined) {
+    try {
+      const manifest = JSON.parse(readFileSync(join(projectDir, "node_modules", "evalctl", "package.json"), "utf8"));
+      if (typeof manifest.version !== "string" || manifest.version.length === 0) {
+        problems.push("installed package.json has no version");
+      } else {
+        version = manifest.version;
+      }
+    } catch (error) {
+      problems.push(`reading installed package.json failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   const bin = join(projectDir, "node_modules", ".bin", isWindows ? "evalctl.cmd" : "evalctl");
   const env = smokeEnv();
   const run = (args) => execFileSync(bin, args, { cwd: projectDir, env, encoding: "utf8", timeout: SMOKE_TIMEOUT_MS, shell: isWindows });
   try {
     const out = run(["--version"]);
-    if (!out.includes(version)) {
+    if (version !== undefined && !out.includes(version)) {
       problems.push(`--version printed ${JSON.stringify(out.trim())}, which does not contain ${version}`);
     }
   } catch (error) {
@@ -120,14 +173,33 @@ function smokeTest(tarballPath, projectDir, version) {
   return problems;
 }
 
+function reportProblems(problems) {
+  for (const problem of problems) {
+    console.error(`verify-package: ${problem}`);
+  }
+  return problems.length > 0;
+}
+
 function main() {
+  const options = parseArguments(process.argv.slice(2));
   const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
   const scratch = mkdtempSync(join(tmpdir(), "verify-package-"));
   try {
+    if (options.mode === "smoke") {
+      const problems = smokeTest(options.tarball, join(scratch, "project"));
+      if (reportProblems(problems)) {
+        return 1;
+      }
+      console.log(`verify-package: ${basename(options.tarball)} installs cleanly and answers --version and --help`);
+      return 0;
+    }
+
+    const packDir = options.mode === "pack" ? options.outDir : scratch;
+    mkdirSync(packDir, { recursive: true });
     npm(["run", "build"], { cwd: root, stdio: ["ignore", "inherit", "inherit"] });
 
-    const [pack] = JSON.parse(npm(["pack", "--json", "--ignore-scripts", "--pack-destination", scratch], { cwd: root, stdio: ["ignore", "pipe", "inherit"] }));
-    const tarballPath = join(scratch, pack.filename);
+    const [pack] = JSON.parse(npm(["pack", "--json", "--ignore-scripts", "--pack-destination", packDir], { cwd: root, stdio: ["ignore", "pipe", "inherit"] }));
+    const tarballPath = join(packDir, pack.filename);
     const problems = findPackProblems(pack);
 
     const bytes = readFileSync(tarballPath);
@@ -146,14 +218,22 @@ function main() {
       problems.push("dist/index.js is not executable in the tarball");
     }
 
-    if (problems.length === 0) {
+    if (options.mode === "full" && problems.length === 0) {
       problems.push(...smokeTest(tarballPath, join(scratch, "project"), pack.version));
     }
-    if (problems.length > 0) {
-      for (const problem of problems) {
-        console.error(`verify-package: ${problem}`);
+    if (reportProblems(problems)) {
+      if (options.mode === "pack") {
+        rmSync(tarballPath, { force: true });
       }
       return 1;
+    }
+
+    if (options.mode === "pack" && process.env.GITHUB_OUTPUT) {
+      const outputs = { filename: pack.filename, integrity, name: pack.name, version: pack.version };
+      appendFileSync(
+        process.env.GITHUB_OUTPUT,
+        `${Object.entries(outputs).map(([key, value]) => `${key}=${value}`).join("\n")}\n`,
+      );
     }
     console.log(
       `verify-package: ${pack.name}@${pack.version} ok (${pack.entryCount} files, ${pack.size} bytes packed, ${pack.unpackedSize} unpacked)`,

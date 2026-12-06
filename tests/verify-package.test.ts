@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { ALLOWED_PATHS, LIMITS, REQUIRED_PATHS, findManifestProblems, findPackProblems } from "../scripts/verify-package.mjs";
+import { ALLOWED_PATHS, LIMITS, REQUIRED_PATHS, findManifestProblems, findPackProblems, parseArguments } from "../scripts/verify-package.mjs";
 
 const GOOD_FILES = ["LICENSE", "README.md", "package.json", "dist/index.js", "dist/index.d.ts", "dist/cli.js", "dist/commands/auth.js", "dist/commands/auth.d.ts"];
 
@@ -133,5 +134,23 @@ describe("this package's own manifest", () => {
       expect(scripts["prepublishOnly"]).toContain(`npm run ${step}`);
     }
     expect(scripts["verify:package"]).toBe("node scripts/verify-package.mjs");
+  });
+});
+
+describe("parseArguments", () => {
+  it("defaults to full mode with no arguments", () => {
+    expect(parseArguments([])).toEqual({ mode: "full" });
+  });
+
+  it("parses --out-dir and --smoke with resolved paths", () => {
+    expect(parseArguments(["--out-dir", "dist-pack"])).toEqual({ mode: "pack", outDir: resolve("dist-pack") });
+    expect(parseArguments(["--smoke", "evalctl-0.1.1.tgz"])).toEqual({ mode: "smoke", tarball: resolve("evalctl-0.1.1.tgz") });
+  });
+
+  it("rejects missing values, unknown flags, and combined modes", () => {
+    expect(() => parseArguments(["--out-dir"])).toThrow("--out-dir needs a directory");
+    expect(() => parseArguments(["--smoke", "--out-dir"])).toThrow("--smoke needs a tarball");
+    expect(() => parseArguments(["--unknown"])).toThrow("unknown argument: --unknown");
+    expect(() => parseArguments(["--out-dir", "a", "--smoke", "b.tgz"])).toThrow("use either --out-dir or --smoke, not both");
   });
 });
