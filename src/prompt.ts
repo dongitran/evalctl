@@ -106,21 +106,22 @@ export function promptPassword(question: string, io: PromptIO): Promise<string> 
     };
 
     /** Consumes one character of an escape sequence; false when it was not part of one and must be read as typed. */
-    const skipEscape = (ch: string): boolean => {
-      if (escape === "esc") {
-        escape = ch === "[" ? "csi" : ch === "O" ? "ss3" : "none";
-        return ch === "[" || ch === "O";
+    const skipEscape = (state: Exclude<EscapeState, "none">, ch: string): boolean => {
+      switch (state) {
+        case "esc":
+          escape = ch === "[" ? "csi" : ch === "O" ? "ss3" : "none";
+          return ch === "[" || ch === "O";
+        case "ss3":
+          escape = "none";
+          return true;
+        case "csi":
+          // CSI: parameter bytes 0x30-0x3F and intermediate bytes 0x20-0x2F, then one final byte 0x40-0x7E.
+          if (ch >= " " && ch <= "?") {
+            return true;
+          }
+          escape = "none";
+          return ch >= "@" && ch <= "~";
       }
-      if (escape === "ss3") {
-        escape = "none";
-        return true;
-      }
-      // CSI: parameter bytes 0x30-0x3F and intermediate bytes 0x20-0x2F, then one final byte 0x40-0x7E.
-      if (ch >= " " && ch <= "?") {
-        return true;
-      }
-      escape = "none";
-      return ch >= "@" && ch <= "~";
     };
 
     function onData(chunk: Buffer | string): void {
@@ -129,7 +130,7 @@ export function promptPassword(question: string, io: PromptIO): Promise<string> 
         if (done) {
           return;
         }
-        if (escape !== "none" && skipEscape(ch)) {
+        if (escape !== "none" && skipEscape(escape, ch)) {
           continue;
         }
         if (ch === ESC) {
@@ -172,6 +173,7 @@ export function readStdin(input: NodeJS.ReadableStream): Promise<string> {
     const cleanup = (): void => {
       input.removeListener("data", onData);
       input.removeListener("end", onEnd);
+      input.removeListener("close", onEnd);
       input.removeListener("error", onError);
     };
     function onData(chunk: Buffer | string): void {
@@ -194,6 +196,7 @@ export function readStdin(input: NodeJS.ReadableStream): Promise<string> {
     }
     input.on("data", onData);
     input.once("end", onEnd);
+    input.once("close", onEnd);
     input.once("error", onError);
   });
 }

@@ -18,14 +18,19 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { CliError, EXIT_CONFLICT, EXIT_VALIDATION } from "./errors.js";
-import { errorMessage, oneLine } from "./util.js";
+import { errorCode, errorMessage, oneLine } from "./util.js";
+
+// Some POSIX open(2) flags are undefined at runtime on Windows even when typed as numbers.
+const fsConstants: Partial<typeof constants> = constants;
+export const O_NOFOLLOW_SAFE = fsConstants.O_NOFOLLOW ?? 0;
+export const O_NONBLOCK_SAFE = fsConstants.O_NONBLOCK ?? 0;
 
 /** `lstat` that treats a missing path as `undefined` and rethrows every other failure. */
 export function tryLstat(path: string): Stats | undefined {
   try {
     return lstatSync(path);
   } catch (err) {
-    if (typeof err === "object" && err !== null && "code" in err && err.code === "ENOENT") {
+    if (errorCode(err) === "ENOENT") {
       return undefined;
     }
     throw err;
@@ -136,7 +141,7 @@ export function readUtf8File(path: string, maxBytes: number): string {
   const tooLarge = (): CliError => new CliError(`${path} exceeds the ${maxBytes}-byte limit.`, { exitCode: EXIT_VALIDATION });
   let content: Buffer;
   try {
-    const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    const fd = openSync(path, constants.O_RDONLY | O_NONBLOCK_SAFE);
     try {
       const stat = fstatSync(fd);
       if (!stat.isFile()) {
@@ -189,10 +194,6 @@ export interface AtomicWriteOptions {
 
 /** Error codes that mean "this filesystem cannot make hard links" (FAT, exFAT, some network and FUSE mounts). */
 const NO_HARD_LINKS = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV", "EMLINK"]);
-
-function errorCode(err: unknown): string | undefined {
-  return typeof err === "object" && err !== null && "code" in err && typeof err.code === "string" ? err.code : undefined;
-}
 
 function writeAll(fd: number, bytes: Buffer, fileMode: number): void {
   let offset = 0;

@@ -112,6 +112,50 @@ describe("screen", () => {
     }
     expect(fake.requests).toHaveLength(0);
   });
+
+  it("handles empty lists, text-mode dry runs and deletes, missing show content, and 422 upload errors", async () => {
+    fake.state.screens.clear();
+    expect((await run(["screen", "list"], sandbox)).stdout).toBe("No screens found.\n");
+
+    fake.state.screens.set("plain.txt", { content: "No trailing newline", origin: "server", current_rev: 1 });
+    const shown = await run(["screen", "show", "plain.txt"], sandbox);
+    expect(shown.code).toBe(0);
+    expect(shown.stdout).not.toContain("Used by");
+    expect(shown.stdout.endsWith("No trailing newline\n")).toBe(true);
+
+    fake.state.scripted.set("GET /api/screens/plain.txt", { status: 200, body: { name: "plain.txt", origin: "server" } });
+    const missingContent = await run(["screen", "show", "plain.txt"], sandbox);
+    expect(missingContent.code).toBe(1);
+    expect(missingContent.stderr).toContain("missing content for screen 'plain.txt'");
+    fake.state.scripted.clear();
+
+    const uploadPath = join(sandbox.dir, "plain.txt");
+    writeFileSync(uploadPath, "Screen text\n");
+    const dryUpload = await run(["screen", "upload", uploadPath, "--dry-run"], sandbox);
+    expect(dryUpload.code).toBe(0);
+    expect(dryUpload.stdout).toBe("Dry run: would upload screen 'plain.txt' (12 bytes).\n");
+
+    fake.state.scripted.set("PUT /api/screens/plain.txt", {
+      status: 422,
+      body: { errors: [{ code: "bad-screen", message: "Invalid format." }], message: "Screen rejected." },
+    });
+    const invalidText = await run(["screen", "upload", uploadPath], sandbox);
+    expect(invalidText.code).toBe(2);
+    expect(invalidText.stderr).toContain("[ERROR] bad-screen: Invalid format.");
+    expect(invalidText.stderr).toContain("Screen rejected.");
+    const invalidJson = await run(["screen", "upload", uploadPath, "--json"], sandbox);
+    expect(invalidJson.code).toBe(2);
+    expect(JSON.parse(invalidJson.stdout)).toMatchObject({ message: "Screen rejected." });
+    fake.state.scripted.clear();
+
+    const dryDelete = await run(["screen", "delete", "plain.txt", "--dry-run"], sandbox);
+    expect(dryDelete.code).toBe(0);
+    expect(dryDelete.stdout).toBe("Dry run: would delete screen 'plain.txt'.\n");
+
+    const deleted = await run(["screen", "delete", "plain.txt", "--yes"], sandbox);
+    expect(deleted.code).toBe(0);
+    expect(deleted.stdout).toBe("Deleted screen plain.txt.\n");
+  });
 });
 
 describe("Git-managed screens", () => {

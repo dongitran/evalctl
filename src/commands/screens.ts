@@ -3,7 +3,7 @@ import type { CommandContext, CommandSpec } from "../context.js";
 import { CliError, EXIT_OK, EXIT_VALIDATION } from "../errors.js";
 import { readUtf8File } from "../fsutil.js";
 import { displayText, emitJson, errOut, formatTable, out, outRaw, printValidationIssues } from "../output.js";
-import { asArray, isObject, stringList } from "../util.js";
+import { asArray, hasDisallowedControls, isObject, stringList } from "../util.js";
 import { authoringBody, confirmAction, isScreenName, MAX_SCREEN_BYTES, yes } from "./common.js";
 
 const SCREENS = "/api/screens";
@@ -53,7 +53,7 @@ async function show(ctx: CommandContext): Promise<number> {
     }
     printValidationIssues(body);
     out();
-    outRaw(content.endsWith("\n") ? content : content + "\n");
+    outRaw(content.endsWith("\n") ? content : `${content}\n`);
   }
   return EXIT_OK;
 }
@@ -66,8 +66,7 @@ async function upload(ctx: CommandContext): Promise<number> {
   if (content.trim() === "" || Array.from(content).length > SCREEN_MAX_CHARS) {
     throw new CliError(`A screen must contain text and be at most ${SCREEN_MAX_CHARS} characters.`, { exitCode: EXIT_VALIDATION });
   }
-  // eslint-disable-next-line no-control-regex -- permit only the layout controls accepted by the server
-  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(content)) {
+  if (hasDisallowedControls(content)) {
     throw new CliError("The screen contains disallowed control characters.", { exitCode: EXIT_VALIDATION });
   }
 

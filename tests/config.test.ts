@@ -192,6 +192,17 @@ describe("config files", () => {
     expect(thrown(() => loadConfig(join(dir, "adir"))).message).toContain("not a regular file");
   });
 
+  it("reports non-ENOENT inspection errors when a regular file sits in place of a parent folder", () => {
+    const blocker = join(dir, "blocker");
+    writeFileSync(blocker, "not a directory");
+    const nested = join(blocker, "sub", "config.json");
+    if (process.platform !== "win32") {
+      expect(thrown(() => loadConfig(nested)).message).toContain("Could not read config file");
+      expect(thrown(() => saveConfig(nested, { server: "https://eval.example.com" })).message).toContain("Could not save config file");
+      expect(inspectConfigFile(nested)).toMatchObject({ exists: true, ok: false, problem: "unsafe" });
+    }
+  });
+
   posixOnly("on POSIX", () => {
     it("writes the file with mode 0600 inside a 0700 directory it creates", () => {
       const path = join(dir, "new", "evalctl", "config.json");

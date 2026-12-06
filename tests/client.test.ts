@@ -265,6 +265,22 @@ describe("rate limits", () => {
     await failure(new ApiClient(url, "tok_example123", { sleepFn: () => Promise.resolve() }).request("GET", "/api/me"));
     expect(seen).toHaveLength(1);
   });
+
+  it("uses the default timer when Retry-After is zero", async () => {
+    let calls = 0;
+    const { url } = await serve((_req, res) => {
+      calls += 1;
+      if (calls === 1) {
+        json(res, 429, { error: "too_many_attempts" }, { "retry-after": "0" });
+      } else {
+        json(res, 200, { ok: true });
+      }
+    });
+    const { status, body } = await new ApiClient(url, "tok_example123").request("GET", "/api/me");
+    expect(status).toBe(200);
+    expect(body).toEqual({ ok: true });
+    expect(calls).toBe(2);
+  });
 });
 
 describe("response handling", () => {
@@ -281,9 +297,34 @@ describe("response handling", () => {
   });
 
   it("rejects a declared length over the cap before reading the body", async () => {
-    const { url } = await serve((_req, res) => json(res, 200, { data: "y".repeat(500) }));
-    const err = await failure(new ApiClient(url, "tok_example123", { maxResponseBytes: 100 }).request("GET", "/api/me"));
+    let bodyRead = false;
+    let bodyCancelled = false;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull() {
+          bodyRead = true;
+        },
+        cancel() {
+          bodyCancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const fetchFn: typeof fetch = () =>
+      Promise.resolve(new Response(body, { status: 200, headers: { "content-type": "application/json", "content-length": "500" } }));
+    const err = await failure(
+      new ApiClient("http://127.0.0.1:1", "tok_example123", { maxResponseBytes: 100, fetchFn }).request("GET", "/api/me"),
+    );
     expect(err.message).toContain("exceeded 100 bytes");
+    expect(bodyRead).toBe(false);
+    expect(bodyCancelled).toBe(true);
+  });
+
+  it("handles a response with a null body", async () => {
+    const fetchFn: typeof fetch = () => Promise.resolve(new Response(null, { status: 204 }));
+    const { status, body } = await new ApiClient("http://127.0.0.1:1", "tok_example123", { fetchFn }).request("DELETE", "/x");
+    expect(status).toBe(204);
+    expect(body).toEqual({});
   });
 
   it("accepts a response that is exactly at the cap", async () => {
@@ -337,10 +378,25 @@ describe("response handling", () => {
   });
 
   it("describes plain-text bodies and strips markup and entities", () => {
-    expect(describeNonJson("upstream connect error", "text/plain")).toBe('a text/plain body: "upstream connect error"');
+    expect(describeNonJson("upstream connect error", "text/plain; charset=utf-8")).toBe('a text/plain body: "upstream connect error"');
     expect(describeNonJson("", "")).toBe("a non-JSON body");
-    expect(describeNonJson("<html><body><b>Fish &amp; chips</b></body></html>", "text/html")).toBe('an HTML page: "Fish & chips"');
+    expect(describeNonJson("<html><body><h1>Service Down</h1><p>later</p></body></html>", "text/html")).toBe('an HTML page: "Service Down"');
+    expect(describeNonJson("<html><body><b>Fish &amp; &lt;chips&gt; &quot;now&quot; &#39;ok&#39;&nbsp;!</b></body></html>", "text/html")).toBe(
+      'an HTML page: "Fish & <chips> "now" \'ok\' !"',
+    );
     expect(describeNonJson("a".repeat(500), "text/plain").length).toBeLessThan(200);
+  });
+
+  it("wraps non-object JSON error responses and falls back to statusText", async () => {
+    const { url } = await serve((_req, res) => json(res, 500, ["bad", "state"]));
+    const err = await failure(new ApiClient(url, "tok_example123").request("GET", "/x"));
+    expect(err.exitCode).toBe(EXIT_RUNTIME);
+    expect(err.message).toBe('HTTP 500 (http_500): ["bad","state"]');
+    expect(err.payload).toEqual({ error: "http_500", message: '["bad","state"]' });
+
+    const { url: emptyMsgUrl } = await serve((_req, res) => json(res, 502, { error: "upstream", message: "" }));
+    const emptyMsgErr = await failure(new ApiClient(emptyMsgUrl, "tok_example123").request("GET", "/x"));
+    expect(emptyMsgErr.message).toContain("HTTP 502 (upstream): Bad Gateway");
   });
 
   it("strips control characters from server-provided messages", async () => {
@@ -390,5 +446,30 @@ describe("transport failures", () => {
     const err = await failure(new ApiClient(closed, "tok_example123").request("GET", "/x"));
     expect(err.exitCode).toBe(EXIT_RUNTIME);
     expect(err.message).toMatch(/failed: ECONNREFUSED/);
+  });
+
+  it("extracts an error code from a nested AggregateError cause and handles plain causes", async () => {
+    const agg = new AggregateError([new Error("no code"), Object.assign(new Error("refused"), { code: "ECONNREFUSED" })], "all failed");
+    const fetchAgg: typeof fetch = () => Promise.reject(new TypeError("fetch failed", { cause: agg }));
+    const aggErr = await failure(new ApiClient("http://127.0.0.1:1", "tok_example123", { fetchFn: fetchAgg }).request("GET", "/x"));
+    expect(aggErr.message).toContain("failed: ECONNREFUSED");
+
+    const noCodeAgg = new AggregateError([new Error("plain inner")], "outer failure");
+    const fetchNoCode: typeof fetch = () => Promise.reject(new TypeError("fetch failed", { cause: noCodeAgg }));
+    const noCodeErr = await failure(new ApiClient("http://127.0.0.1:1", "tok_example123", { fetchFn: fetchNoCode }).request("GET", "/x"));
+    expect(noCodeErr.message).toContain("failed: outer failure");
+
+    const fetchNonError: typeof fetch = () => Promise.reject(new Error("socket hang up"));
+    const plainErr = await failure(new ApiClient("http://127.0.0.1:1", "tok_example123", { fetchFn: fetchNonError }).request("GET", "/x"));
+    expect(plainErr.message).toContain("failed: socket hang up");
+  });
+
+  it("reports a caller-initiated abort distinctly from a request timeout", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const { url } = await serve((_req, res) => json(res, 200, {}));
+    const err = await failure(new ApiClient(url, "tok_example123").request("GET", "/x", { signal: controller.signal }));
+    expect(err.exitCode).toBe(EXIT_RUNTIME);
+    expect(err.message).toContain("was aborted");
   });
 });

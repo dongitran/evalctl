@@ -266,6 +266,14 @@ describe("readStdin", () => {
     input.destroy(new Error("pipe broke"));
     await expect(pending).rejects.toThrow("pipe broke");
   });
+
+  it("settles with buffered input when the stream closes without emitting end", async () => {
+    const input = new PassThrough();
+    const pending = readStdin(input);
+    input.write("partial");
+    input.destroy();
+    expect(await pending).toBe("partial");
+  });
 });
 
 describe("confirmPrompt", () => {

@@ -81,13 +81,8 @@ export function renderTemplateYaml(template: string, scenarioId: string, options
   const overrideTwin = twin !== null && twin !== defaultTwin ? twin : null;
   const targetTwin = twin ?? defaultTwin;
   const result: string[] = [];
+  const twinLine = overrideTwin === null ? null : `twin: ${yamlScalar(overrideTwin)}`;
   let twinWritten = false;
-  const writeTwin = (): void => {
-    if (overrideTwin !== null && !twinWritten) {
-      result.push(`twin: ${yamlScalar(overrideTwin)}`);
-      twinWritten = true;
-    }
-  };
 
   const lines = template.split(/\r\n|\n|\r/);
   // The final line break leaves one empty entry behind; the result gets its own single trailing newline below.
@@ -99,17 +94,23 @@ export function renderTemplateYaml(template: string, scenarioId: string, options
       result.push(`id: ${yamlScalar(scenarioId)}`);
     } else if (line.startsWith("title:")) {
       result.push(typeof options.title === "string" ? `title: ${yamlScalar(options.title)}` : line);
-      writeTwin();
+      if (twinLine !== null && !twinWritten) {
+        result.push(twinLine);
+        twinWritten = true;
+      }
     } else if (line.startsWith("twin:")) {
-      writeTwin();
+      if (twinLine !== null && !twinWritten) {
+        result.push(twinLine);
+        twinWritten = true;
+      }
     } else if (line.startsWith("opening:") && defaultTwin !== "" && targetTwin !== defaultTwin) {
       result.push(replaceGreeting(line, defaultTwin, targetTwin));
     } else {
       result.push(line);
     }
   }
-  if (overrideTwin !== null && !twinWritten) {
-    result.splice(1, 0, `twin: ${yamlScalar(overrideTwin)}`);
+  if (twinLine !== null && !twinWritten) {
+    result.splice(1, 0, twinLine);
   }
   return `${result.join("\n")}\n`;
 }

@@ -206,6 +206,12 @@ describe("argument errors", () => {
     expect((await run(["tokens", "list", "--yes"], sandbox)).code).toBe(2);
     expect((await run(["tokens", "revoke-all", "--yes", "--dry-run", "--server", fake.url], sandbox)).code).toBe(0);
   });
+
+  it("stops scanning for a command name after --", async () => {
+    const result = await run(["--", "whoami"], sandbox);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("Usage: evalctl [global options] <command>");
+  });
 });
 
 describe("global options", () => {

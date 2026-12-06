@@ -1,7 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { CliError, EXIT_AUTH, EXIT_RUNTIME, exitCodeForStatus } from "./errors.js";
 import { VERSION } from "./version.js";
-import { cellText, isObject, oneLine, truncate, type JsonObject } from "./util.js";
+import { cellText, errorCode, isObject, oneLine, truncate, type JsonObject } from "./util.js";
 
 export const REQUEST_TIMEOUT_MS = 30_000;
 export const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
@@ -50,25 +50,35 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
   return sleep(ms, undefined, { signal });
 }
 
+function parseRetryAfter(header: string | undefined): number | null {
+  if (header === undefined || !/^\s*\d+(?:\.\d+)?\s*$/.test(header)) {
+    return null;
+  }
+  const seconds = Number(header);
+  return Number.isFinite(seconds) ? seconds : null;
+}
+
 /**
  * Milliseconds to wait for a numeric `Retry-After` (seconds); null when the header is absent or not a number, and also
  * when the wait is longer than `MAX_RETRY_SLEEP_MS`: a lockout or a per-minute limit would still answer 429 after a short
  * sleep, so retrying only adds delay. The caller gets the 429 at once and can read the wait in its message.
  */
 export function retryDelayMs(header: string | undefined): number | null {
-  if (header === undefined || !/^\s*\d+(?:\.\d+)?\s*$/.test(header)) {
+  const seconds = parseRetryAfter(header);
+  if (seconds === null) {
     return null;
   }
-  const ms = Number(header) * 1000;
+  const ms = seconds * 1000;
   return ms > MAX_RETRY_SLEEP_MS ? null : ms;
 }
 
 /** The whole seconds a numeric `Retry-After` asks for, or null; shown to the person when a 429 is not retried. */
 function retryAfterSeconds(header: string | undefined): number | null {
-  if (header === undefined || !/^\s*\d+(?:\.\d+)?\s*$/.test(header)) {
+  const parsed = parseRetryAfter(header);
+  if (parsed === null) {
     return null;
   }
-  const seconds = Math.ceil(Number(header));
+  const seconds = Math.ceil(parsed);
   return Number.isSafeInteger(seconds) ? seconds : null;
 }
 
@@ -100,14 +110,12 @@ function causeOf(err: unknown): unknown {
 }
 
 function causeCode(cause: unknown): string | undefined {
-  if (typeof cause !== "object" || cause === null) {
-    return undefined;
-  }
-  if ("code" in cause && typeof cause.code === "string") {
-    return cause.code;
+  const direct = errorCode(cause);
+  if (direct !== undefined) {
+    return direct;
   }
   // Dual-stack connection failures arrive as an AggregateError whose members carry the code.
-  if ("errors" in cause && Array.isArray(cause.errors)) {
+  if (typeof cause === "object" && cause !== null && "errors" in cause && Array.isArray(cause.errors)) {
     for (const inner of cause.errors as unknown[]) {
       const code = causeCode(inner);
       if (code !== undefined) {
@@ -171,17 +179,24 @@ export class ApiClient {
       });
       return { status: response.status, statusText: response.statusText, headers: responseHeaders, bytes };
     } catch (err) {
-      throw this.mapTransportError(err, method, url);
+      throw this.mapTransportError(err, method, url, signal, timeout);
     }
   }
 
   private async readBounded(response: Response, url: string): Promise<Buffer> {
     const cap = this.maxResponseBytes;
     const tooLarge = (): CliError => new CliError(`Response from ${url} exceeded ${cap} bytes`, { exitCode: EXIT_RUNTIME });
-    const declared = Number(response.headers.get("content-length"));
-    if (Number.isFinite(declared) && declared > cap) {
-      await response.body?.cancel();
-      throw tooLarge();
+    const contentLength = response.headers.get("content-length");
+    if (contentLength !== null && contentLength.trim() !== "") {
+      const declared = Number(contentLength);
+      if (Number.isFinite(declared) && declared > cap) {
+        try {
+          await response.body?.cancel();
+        } catch {
+          // Ignore stream-cancel errors so the size-limit error is always reported.
+        }
+        throw tooLarge();
+      }
     }
     if (response.body === null) {
       return Buffer.alloc(0);
@@ -189,24 +204,41 @@ export class ApiClient {
     const reader = response.body.getReader();
     const chunks: Buffer[] = [];
     let total = 0;
-    for (;;) {
-      const { done, value } = (await reader.read()) as { done: boolean; value?: Uint8Array };
-      if (done || value === undefined) {
-        break;
+    try {
+      for (;;) {
+        const step: { done: boolean; value?: unknown } = await reader.read();
+        if (step.done || !(step.value instanceof Uint8Array)) {
+          break;
+        }
+        total += step.value.byteLength;
+        if (total > cap) {
+          try {
+            await reader.cancel();
+          } catch {
+            // Ignore stream-cancel errors so the size-limit error is always reported.
+          }
+          throw tooLarge();
+        }
+        chunks.push(Buffer.from(step.value));
       }
-      total += value.byteLength;
-      if (total > cap) {
-        await reader.cancel();
-        throw tooLarge();
-      }
-      chunks.push(Buffer.from(value));
+      return Buffer.concat(chunks);
+    } finally {
+      reader.releaseLock();
     }
-    return Buffer.concat(chunks);
   }
 
-  private mapTransportError(err: unknown, method: string, url: string): CliError {
+  private mapTransportError(
+    err: unknown,
+    method: string,
+    url: string,
+    signal: AbortSignal | undefined,
+    timeout: AbortSignal,
+  ): CliError {
     if (err instanceof CliError) {
       return err;
+    }
+    if (signal?.aborted === true && !timeout.aborted) {
+      return new CliError(`${method} ${url} was aborted`, { exitCode: EXIT_RUNTIME });
     }
     if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
       return new CliError(`${method} ${url} timed out after ${this.timeoutMs} ms`, { exitCode: EXIT_RUNTIME });

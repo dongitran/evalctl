@@ -183,6 +183,29 @@ describe("renderTemplateYaml", () => {
     expect(text).toContain("opening: Hi Example Agent,");
   });
 
+  it("rewrites single-quoted and commented openings, and leaves non-matching openings untouched", () => {
+    const single = renderTemplateYaml(
+      "id: x\ntitle: T\nopening: 'Hi Example Agent, it''s working.' # note\n",
+      "alpha",
+      { defaultTwin: "Example Agent", twin: "Beta Agent" },
+    );
+    expect(single).toContain('opening: "Hi Beta Agent, it\'s working." # note\n');
+
+    const plainWithComment = renderTemplateYaml(
+      "id: x\ntitle: T\nopening: Hi Example Agent, hello # trailing\n",
+      "alpha",
+      { defaultTwin: "Example Agent", twin: "Beta Agent" },
+    );
+    expect(plainWithComment).toContain("opening: Hi Beta Agent, hello # trailing\n");
+
+    const unmatched = renderTemplateYaml(
+      "id: x\ntitle: T\nopening: Good morning, can you help?\n",
+      "alpha",
+      { defaultTwin: "Example Agent", twin: "Beta Agent" },
+    );
+    expect(unmatched).toContain("opening: Good morning, can you help?\n");
+  });
+
   it("normalizes line endings and ends with exactly one newline", () => {
     expect(renderTemplateYaml("id: x\r\ntitle: T\r\n", "alpha", { defaultTwin: "Example Agent" })).toBe("id: alpha\ntitle: T\n");
     expect(renderTemplateYaml("id: x\ntitle: T", "alpha", { defaultTwin: "Example Agent" })).toBe("id: alpha\ntitle: T\n");

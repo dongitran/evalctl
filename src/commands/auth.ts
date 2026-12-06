@@ -12,7 +12,7 @@ import {
   normalizeServerUrl,
 } from "../config.js";
 import type { CommandContext, CommandSpec } from "../context.js";
-import { assertCanConfirm } from "./common.js";
+import { assertCanConfirm, yes } from "./common.js";
 import { CliError, EXIT_OK, EXIT_RUNTIME, EXIT_VALIDATION } from "../errors.js";
 import { displayText, emitJson, errOut, formatTable, formatTimestamp, out } from "../output.js";
 import { confirmPrompt, promptLine, promptPassword, readStdin, type PromptIO } from "../prompt.js";
@@ -243,7 +243,7 @@ async function tokensList(ctx: CommandContext): Promise<number> {
     t["token_id"],
     t["prefix"],
     t["scope"],
-    t["label"] || "-",
+    t["label"] === "" ? "-" : (t["label"] ?? "-"),
     formatTimestamp(t["last_used"]),
     formatTimestamp(t["abs_expires"]),
   ]);
@@ -308,8 +308,6 @@ async function tokensRevokeAll(ctx: CommandContext): Promise<number> {
   return EXIT_OK;
 }
 
-const yesOption = { type: "boolean", short: "y", description: "Skip the confirmation prompt" } as const;
-
 export const authCommands: readonly CommandSpec[] = [
   {
     name: "login",
@@ -357,7 +355,7 @@ export const authCommands: readonly CommandSpec[] = [
         name: "revoke-all",
         summary: "Revoke every token of this account",
         usage: "tokens revoke-all [--yes]",
-        options: { yes: yesOption },
+        options: { yes },
         positionals: { min: 0, max: 0 },
         handler: tokensRevokeAll,
       },

@@ -68,6 +68,19 @@ describe("list and show", () => {
     expect(output.stdout.endsWith(BETA)).toBe(true);
     expect((await run(["show", "beta", "--yaml"], sandbox)).stdout).toBe(BETA);
     expect(JSON.parse((await run(["show", "beta", "--json"], sandbox)).stdout)).toMatchObject({ id: "beta", yaml_text: BETA });
+
+    fake.state.scripted.set("GET /api/scenarios/beta", {
+      status: 200,
+      body: { id: "beta", origin: "server", status: "active", base_scenario_id: "alpha", upstream_drifted: true, upstream_deleted: false, yaml_text: BETA },
+    });
+    const forked = await run(["show", "beta"], sandbox);
+    expect(forked.code).toBe(0);
+    expect(forked.stdout).toContain("Forked   alpha (drifted=true, deleted=false)");
+
+    fake.state.scripted.set("GET /api/scenarios/beta", { status: 200, body: { id: "beta" } });
+    const missingYaml = await run(["show", "beta"], sandbox);
+    expect(missingYaml.code).toBe(1);
+    expect(missingYaml.stderr).toContain("missing canonical scenario YAML");
   });
 });
 
@@ -105,6 +118,23 @@ describe("new", () => {
     expect(readFileSync(target, "utf8")).toContain("twin: Beta Agent\n");
     expect((await run([...args, "--twin", "Example Agent", "--force"], sandbox)).code).toBe(0);
     expect(readFileSync(target, "utf8")).toContain("twin: Example Agent\n");
+  });
+
+  it("prints text summaries for dry-run and create, and refuses an empty template catalogue", async () => {
+    const dry = await run(["new", "gamma-copy", "--dry-run"], sandbox);
+    expect(dry.code).toBe(0);
+    expect(dry.stdout).toContain("Dry run: would write");
+    expect(dry.stdout).toContain("from template 'qa'.");
+
+    const created = await run(["new", "gamma-copy"], sandbox);
+    expect(created.code).toBe(0);
+    expect(created.stdout).toContain("Created ");
+    expect(created.stdout).toContain("from template 'qa'.");
+
+    fake.state.meta = { default_twin: "Example Agent", templates: {} };
+    const noTemplates = await run(["new", "delta-copy"], sandbox);
+    expect(noTemplates.code).toBe(2);
+    expect(noTemplates.stderr).toContain("returned no scenario templates");
   });
 });
 
@@ -190,6 +220,31 @@ describe("pull", () => {
     expect((await run(["pull", "alpha"], sandbox)).code).toBe(1);
     expect(readFileSync(yamlPath, "utf8")).toBe("id: alpha\ntitle: Alpha edit\n");
     expect(readFileSync(statePath, "utf8")).toBe(current);
+  });
+
+  it("prints text summaries, refuses sidecar or screens name collisions, and rejects screens without content", async () => {
+    const sidecarCollision = await run(["pull", "alpha", "--out", SIDECAR_FILENAME], sandbox);
+    expect(sidecarCollision.code).toBe(2);
+    expect(sidecarCollision.stderr).toContain(SIDECAR_FILENAME);
+
+    const screensCollision = await run(["pull", "alpha", "--out", "screens"], sandbox);
+    expect(screensCollision.code).toBe(2);
+    expect(screensCollision.stderr).toContain("separate from the screens directory");
+
+    const dryText = await run(["pull", "alpha", "--dry-run"], sandbox);
+    expect(dryText.code).toBe(0);
+    expect(dryText.stdout).toContain("Dry run: would pull alpha (git) ->");
+    expect(dryText.stdout).toContain("screen ");
+
+    const pulledServer = await run(["pull", "beta"], sandbox);
+    expect(pulledServer.code).toBe(0);
+    expect(pulledServer.stdout).toContain("Pulled beta (server) ->");
+    expect(pulledServer.stdout).toContain("Rev 1  ETag ");
+
+    fake.state.scripted.set("GET /api/screens/alpha-screen.txt", { status: 200, body: { name: "alpha-screen.txt" } });
+    const missingScreen = await run(["pull", "alpha"], sandbox);
+    expect(missingScreen.code).toBe(1);
+    expect(missingScreen.stderr).toContain("missing content for screen 'alpha-screen.txt'");
   });
 });
 
@@ -307,6 +362,19 @@ describe("validate and push", () => {
     expect(fake.requests.some(({ method }) => method === "PUT")).toBe(false);
     expect(existsSync(join(sandbox.dir, SIDECAR_FILENAME))).toBe(false);
   });
+
+  it("refuses dry-run pushes to archived scenarios and flags unexpected saved IDs", async () => {
+    expect((await run(["archive", "beta", "--yes"], sandbox)).code).toBe(0);
+    const file = write("beta.yaml", EDITED);
+    const archivedDry = await run(["push", file, "--dry-run"], sandbox);
+    expect(archivedDry.code).toBe(4);
+    expect(archivedDry.stderr).toContain("is archived. Restore it before updating.");
+
+    fake.state.scripted.set("POST /api/scenarios", { status: 201, body: { id: "INVALID_ID", current_rev: 1 } });
+    const badId = await run(["push", file, "--create"], sandbox);
+    expect(badId.code).toBe(1);
+    expect(badId.stderr).toContain("unexpected scenario ID after saving");
+  });
 });
 
 describe("fork", () => {
@@ -341,6 +409,32 @@ describe("fork", () => {
     expect(fake.lastRequest("POST", "/api/scenarios/alpha/fork")?.body).toEqual({ new_id: "alpha-copy", yaml: EDITED, summary: "Beta" });
     expect(fake.lastRequest("GET", "/api/scenarios/alpha-copy")).toBeUndefined();
     expect(existsSync(join(sandbox.dir, "alpha-copy.yaml"))).toBe(false);
+  });
+
+  it("handles text-mode dry runs, text-mode forks, 422 errors, and mismatched server IDs", async () => {
+    fake.state.validationWarnings = [...WARNINGS];
+    const dryFail = await run(["fork", "alpha", "alpha-dry"], sandbox, {});
+    expect(dryFail.code).toBe(2);
+    expect(dryFail.stderr).toContain("[WARN-UNACKED] check-title");
+
+    const dryBlock = await run(["fork", "alpha", "alpha-dry", "--dry-run"], sandbox);
+    expect(dryBlock.code).toBe(2);
+    expect(dryBlock.stderr).toContain("[WARN-UNACKED] check-title");
+
+    const dryOk = await run(["fork", "alpha", "alpha-dry", "--dry-run", ...ACKS], sandbox);
+    expect(dryOk.code).toBe(0);
+    expect(dryOk.stdout).toContain("Dry run OK: would fork 'alpha' -> 'alpha-dry'.");
+
+    fake.state.validationWarnings = [];
+    const textFork = await run(["fork", "alpha", "alpha-text"], sandbox);
+    expect(textFork.code).toBe(0);
+    expect(textFork.stdout).toContain("Forked alpha -> alpha-text");
+    expect(textFork.stdout).toContain("Pulled to ");
+
+    fake.state.scripted.set("POST /api/scenarios/alpha/fork", { status: 201, body: { id: "wrong-id" } });
+    const mismatched = await run(["fork", "alpha", "alpha-wrong", "--no-pull"], sandbox);
+    expect(mismatched.code).toBe(1);
+    expect(mismatched.stderr).toContain("unexpected scenario ID after forking");
   });
 });
 
@@ -389,6 +483,21 @@ describe("history, diff and state changes", () => {
     expect(fake.lastRequest("GET", "/api/scenarios/beta/revisions/1")).toBeDefined();
     expect((await run(["diff", "beta", "--local", "beta.yaml", "--to", "current"], sandbox)).stdout).toBe("No differences.\n");
     expect(JSON.parse((await run(["diff", "beta", "--to", "1", "--json"], sandbox)).stdout)).toMatchObject({ changed: false });
+    expect((await run(["diff", "beta", "--from", "1", "--to", "1"], sandbox)).stdout).toBe("No differences.\n");
+
+    fake.state.scripted.set("GET /api/scenarios/beta/revisions", { status: 200, body: { scenario_id: "beta", revisions: [] } });
+    expect((await run(["history", "beta"], sandbox)).stdout).toBe("No revisions for beta.\n");
+    fake.state.scripted.clear();
+  });
+
+  it("returns exit 2 when rollback or restore receives a 422 validation failure", async () => {
+    fake.state.scripted.set("POST /api/scenarios/beta/rollback", {
+      status: 422,
+      body: { ok: false, errors: [{ code: "broken-rev", message: "Cannot roll back." }] },
+    });
+    const rejected = await run(["rollback", "beta", "1", "--yes"], sandbox);
+    expect(rejected.code).toBe(2);
+    expect(rejected.stderr).toContain("[ERROR] broken-rev: Cannot roll back.");
   });
 
   it("rolls back with If-Match and clears only the local revision's ETag", async () => {

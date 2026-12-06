@@ -13,7 +13,7 @@ import type {
 } from "./context.js";
 import { CliError, EXIT_OK, EXIT_RUNTIME, EXIT_VALIDATION, errorToJson } from "./errors.js";
 import { emitJson, errOut, out, withOutputSinks, type TextSink } from "./output.js";
-import { errorMessage, type JsonObject } from "./util.js";
+import { errorCode, errorMessage, type JsonObject } from "./util.js";
 import { PROGRAM, VERSION } from "./version.js";
 
 const DESCRIPTION = "Zero-dependency CLI for direct evaluation scenario authoring and run orchestration";
@@ -128,7 +128,7 @@ function parseCommandLine(argv: readonly string[], registry: readonly CommandSpe
   } catch (err) {
     // Node's message ends with advice about `--` that does not apply here; keep its first sentence.
     const message = errorMessage(err).split(". ")[0] ?? "Invalid arguments";
-    const unknownOption = typeof err === "object" && err !== null && "code" in err && err.code === "ERR_PARSE_ARGS_UNKNOWN_OPTION";
+    const unknownOption = errorCode(err) === "ERR_PARSE_ARGS_UNKNOWN_OPTION";
     const where = [PROGRAM, ...path.map((step) => step.name)].join(" ");
     throw new CliError(unknownOption ? `${message}. Run '${where} --help' to list its options.` : message, {
       exitCode: EXIT_VALIDATION,
@@ -222,8 +222,13 @@ function makeContext(parsed: Parsed, io: RuntimeIO): CommandContext {
       return value;
     }
     if (Array.isArray(value)) {
-      const last = [...(value as readonly (string | boolean)[])].reverse().find((item) => typeof item === "string");
-      return typeof last === "string" ? last : undefined;
+      for (let i = value.length - 1; i >= 0; i -= 1) {
+        const item: unknown = value[i];
+        if (typeof item === "string") {
+          return item;
+        }
+      }
+      return undefined;
     }
     return undefined;
   };

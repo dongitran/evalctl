@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -8,6 +8,7 @@ import {
   extractScreens,
   loadSidecar,
   lookupSidecar,
+  recordScenarioAction,
   resolveEtagForAction,
   saveSidecar,
   updateSidecar,
@@ -48,6 +49,18 @@ describe("sidecar file", () => {
   it("repairs a state whose maps have the wrong type", () => {
     writeFileSync(join(dir, SIDECAR_FILENAME), JSON.stringify({ version: 3, scenarios: [], files: "x" }));
     expect(loadSidecar(dir)).toEqual({ version: 3, scenarios: {}, files: {} });
+  });
+
+  it("treats a directory or symbolic link in place of the state file as an empty state", () => {
+    mkdirSync(join(dir, SIDECAR_FILENAME));
+    expect(loadSidecar(dir)).toEqual({ version: 1, scenarios: {}, files: {} });
+    rmSync(join(dir, SIDECAR_FILENAME), { recursive: true, force: true });
+    if (process.platform !== "win32") {
+      const target = join(dir, "other.json");
+      writeFileSync(target, JSON.stringify({ version: 1, scenarios: { a: { id: "a" } }, files: {} }));
+      symlinkSync(target, join(dir, SIDECAR_FILENAME));
+      expect(loadSidecar(dir)).toEqual({ version: 1, scenarios: {}, files: {} });
+    }
   });
 
   it("reads a file that starts with a byte order mark", () => {
@@ -143,6 +156,13 @@ describe("updateSidecar and lookupSidecar", () => {
     saveSidecar(dir, state);
     expect(lookupSidecar(join(dir, "alpha.yaml"), null, { serverUrl: "https://eval.example.com" }).entry).toBeNull();
     expect(lookupSidecar(join(dir, "alpha.yaml")).entry).toMatchObject({ id: "alpha" });
+  });
+
+  it("ignores scenario action updates when no same-origin sidecar entry exists", () => {
+    const yamlPath = join(dir, "alpha.yaml");
+    expect(recordScenarioAction(dir, "alpha", detail, server)).toBe(false);
+    updateSidecar(yamlPath, detail, server);
+    expect(recordScenarioAction(dir, "alpha", detail, "https://other.example.com")).toBe(false);
   });
 });
 

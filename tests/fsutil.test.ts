@@ -139,6 +139,13 @@ describe("checkOutputPath", () => {
     writeFileSync(join(dir, "afile"), "x");
     expect(failure(() => checkOutputPath(join(dir, "afile", "out.yaml"), join(dir, "afile"))).message).toContain("not a directory");
   });
+
+  it.skipIf(!posix)("reports an unresolvable anchor such as a dangling symlink working directory", () => {
+    const broken = join(dir, "broken-base");
+    symlinkSync(join(dir, "does-not-exist"), broken);
+    const err = failure(() => checkOutputPath(join(broken, "out.yaml"), broken));
+    expect(err.message).toContain("Could not inspect output path");
+  });
 });
 
 describe("readUtf8File", () => {
@@ -147,7 +154,8 @@ describe("readUtf8File", () => {
     expect(readUtf8File(join(dir, "a.txt"), 100)).toBe("one\ntwo\nthree\n");
   });
 
-  it("refuses a file over the limit, a directory and invalid UTF-8", () => {
+  it("refuses a missing file, a file over the limit, a directory and invalid UTF-8", () => {
+    expect(failure(() => readUtf8File(join(dir, "missing.txt"), 10)).message).toContain("Could not read");
     writeFileSync(join(dir, "big.txt"), "x".repeat(11));
     expect(failure(() => readUtf8File(join(dir, "big.txt"), 10)).message).toContain("10-byte limit");
     expect(failure(() => readUtf8File(dir, 10)).message).toContain("regular file");

@@ -12,8 +12,7 @@ const MAX_TABLE_CELLS = 4_000_000;
 
 /** Splits text into lines that keep their own line break, so a missing final newline stays visible. */
 export function splitLinesKeepEnds(text: string): string[] {
-  const lines = text.match(/[^\n]*\n|[^\n]+$/g);
-  return lines === null ? [] : lines;
+  return text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
 }
 
 function diffOps(from: readonly string[], to: readonly string[]): Op[] {
@@ -61,11 +60,11 @@ function diffOps(from: readonly string[], to: readonly string[]): Op[] {
         j += 1;
       }
     }
-    for (; i < a.length; i += 1) {
-      ops.push({ tag: "delete", line: a[i] ?? "" });
+    for (const line of a.slice(i)) {
+      ops.push({ tag: "delete", line });
     }
-    for (; j < b.length; j += 1) {
-      ops.push({ tag: "insert", line: b[j] ?? "" });
+    for (const line of b.slice(j)) {
+      ops.push({ tag: "insert", line });
     }
   }
   ops.push(...from.slice(endFrom).map((line): Op => ({ tag: "equal", line })));
