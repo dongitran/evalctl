@@ -55,6 +55,9 @@ without it; CI provides it. Add `--history` to read every version of every file 
 to check only what is staged, `--tarball` to check the files inside the package that `npm pack` would produce
 (build first), and `--message-file PATH` to check one commit message and its author.
 
+Pull requests are also checked in CI by CodeQL (`javascript-typescript` and `actions`), `zizmor` (when files under
+`.github/` change), and `dependency-review`.
+
 ## Git hooks
 
 `npm install` runs `husky` (the `prepare` script) and enables three hooks:

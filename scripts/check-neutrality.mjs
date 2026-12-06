@@ -80,11 +80,15 @@ const IGNORE_LINES = new Set([
 ]);
 
 const IPV4_RE = /(?<![\d.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?!\d)(?!\.\d)/g;
-const URL_RE = /\b[a-z][a-z0-9+.-]+:\/\/(\[[0-9a-f:.%a-z]+\][^\s"'`<>(){}\\^|]*|[^\s"'`<>()[\]{}\\^|]+)/gi;
-// A link that leaves out the scheme (`//host/path`): only with a dotted host and not glued to a word or an escape, so
-// `a//b`, comments and the end of a regular expression (`\//i.test`) stay clear.
-const SCHEMELESS_URL_RE = /(?<![\w:/.\\])\/\/([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+[^\s"'`<>()[\]{}\\^|]*)/g;
-const EMAIL_RE = /[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})/g;
+// Bracketed IPv6 literals (with optional RFC 6874 zone ID) keep hex address chars separate from zone ID chars to
+// avoid overlapping character ranges and backtracking; the negative lookbehind keeps scheme matching linear-time.
+const URL_RE =
+  /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]+:\/\/((?:[^\s"'`<>()[\]{}\\^|/?#@]+@)?\[[0-9a-f.]*:[0-9a-f:.]*(?:%[0-9a-z._~%-]+)?\][^\s"'`<>(){}\\^|]*|[^\s"'`<>()[\]{}\\^|]+)/gi;
+// A link that leaves out the scheme (`//host/path` or `//[ipv6]/path`): only with a dotted or bracketed IPv6 host
+// and not glued to a word or an escape, so `a//b`, comments and the end of a regular expression (`\//i.test`) stay clear.
+const SCHEMELESS_URL_RE =
+  /(?<![\w:/.\\])\/\/((?:[^\s"'`<>()[\]{}\\^|/?#@]+@)?\[[0-9a-f.]*:[0-9a-f:.]*(?:%[0-9a-z._~%-]+)?\][^\s"'`<>(){}\\^|]*|[a-z0-9-]+(?:\.[a-z0-9-]+)+[^\s"'`<>()[\]{}\\^|]*)/gi;
+const EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})/g;
 const UNIX_HOME_RE = /(?<![\w.~-])\/(?:home|Users)\/[A-Za-z0-9._-]+/g;
 const WINDOWS_HOME_RE = /[A-Za-z]:[\\/]{1,2}Users[\\/]{1,2}[A-Za-z0-9._-]+/g;
 const WSL_HOME_RE = /\/mnt\/[a-z]\/Users\/[^/\s"'`]+/gi;
@@ -121,19 +125,34 @@ export function fold(text) {
   return String(text).normalize("NFKD").replace(INVISIBLE_RE, "").normalize("NFKC");
 }
 
+// Template/glob placeholders (such as `${host}`, `*.example`, `<host>`, `%s`, `%HOST%`) cannot be judged as hosts;
+// IPv6 zone IDs (`[fe80::1%eth0]`) and percent-encoded hostnames (`host%2etest`) do not match and are checked.
+const PLACEHOLDER_HOST_RE = /[${}*<>]|^%[a-z_][a-z0-9_]*%?$/i;
+
 function hostOf(rest) {
   const authority = rest.split(/[/?#]/, 1)[0] ?? "";
   const withoutUser = authority.includes("@") ? authority.slice(authority.lastIndexOf("@") + 1) : authority;
-  const host = withoutUser.startsWith("[") ? withoutUser.slice(0, withoutUser.indexOf("]") + 1) : withoutUser.replace(/:\d*$/, "");
-  return host.toLowerCase().replace(/[.,;:!?)\]]+$/, (tail) => (host.startsWith("[") ? tail.replace(/[^\]]*$/, "") : tail));
+  const trimmed = withoutUser.replace(/[.,;:!?)]+$/, "");
+  if (trimmed.startsWith("[")) {
+    const close = trimmed.indexOf("]");
+    if (close !== -1) {
+      const after = trimmed.slice(close + 1);
+      if (after === "" || /^:\d*$/.test(after)) {
+        return trimmed.slice(0, close + 1).toLowerCase();
+      }
+    }
+    return trimmed.toLowerCase();
+  }
+  return trimmed.replace(/:\d*$/, "").replace(/[.,;:!?)\]]+$/, "").toLowerCase();
 }
 
 function urlAllowed(host, rest) {
   if (host === "github.com") {
     const authority = rest.split(/[/?#]/, 1)[0] ?? "";
-    return REPOSITORY_PATH_RE.test(rest.slice(authority.length));
+    const pathPart = rest.slice(authority.length);
+    return REPOSITORY_PATH_RE.test(pathPart) && !/\/\.\.(?:[/?#]|$)/.test(pathPart);
   }
-  return ALLOWED_HOSTS.some((allowed) => host === allowed || (!allowed.startsWith("[") && host.endsWith(`.${allowed}`)));
+  return ALLOWED_HOSTS.some((allowed) => host === allowed || (!/^[\d[]/.test(allowed) && host.endsWith(`.${allowed}`)));
 }
 
 function emailAllowed(address, domain) {
@@ -184,8 +203,9 @@ export function scanText(text, path) {
     for (const match of content.matchAll(URL_RE)) {
       const rest = match[1] ?? "";
       const host = hostOf(rest);
-      // A placeholder such as `${host}` or a glob cannot be judged; real hosts never contain these.
-      if (host === "" || /[${}*<>%]/.test(host) || urlAllowed(host, rest)) {
+      // A placeholder such as `${host}`, a glob or `%HOST%` cannot be judged; real hosts (including IPv6 zone IDs and
+      // percent-encoded hostnames) are checked against the allowlist.
+      if (host === "" || PLACEHOLDER_HOST_RE.test(host) || urlAllowed(host, rest)) {
         continue;
       }
       findings.push(finding("url-host", path, line, match[0]));

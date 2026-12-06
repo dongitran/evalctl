@@ -33,6 +33,7 @@ const ip = (...octets: number[]): string => octets.join(".");
 const email = (user: string, domain: string): string => `${user}${"@"}${domain}`;
 const homePath = (...parts: string[]): string => ["", "home", ...parts].join("/");
 const ai = (...parts: string[]): string => parts.join("");
+const ipv6 = (...parts: string[]): string => `[${parts.join(":")}]`;
 const foreignHost = (): string => ["intranet", "test-host", "net"].join(".");
 const foreignMail = (): string => ["mail", "test-corp", "net"].join(".");
 const rules = (text: string): string[] => scanText(text, "f.txt").map((item) => String(item.rule));
@@ -105,6 +106,32 @@ describe("scanText", () => {
       expect(rules(url("${host}"))).toEqual([]);
       expect(rules(url("*.test-corp"))).toEqual([]);
       expect(rules(url("<host>"))).toEqual([]);
+      expect(rules(url("%s"))).toEqual([]);
+      expect(rules(url("%HOST%"))).toEqual([]);
+    });
+
+    it("allows bracketed loopback IPv6 and blocks non-loopback or zoned IPv6 hosts", () => {
+      expect(rules(plainUrl("[::1]:8080/"))).toEqual([]);
+      expect(rules(`see ${plainUrl("[::1]")}.`)).toEqual([]);
+      expect(rules(`see ${plainUrl("[::1]:8080")}.`)).toEqual([]);
+      expect(rules("//[::1]:8080/x")).toEqual([]);
+      expect(rules(plainUrl(`${ipv6("fe80", "", "1%eth0")}/`))).toEqual(["url-host"]);
+      expect(rules(plainUrl(`${ipv6("fe80", "", "1%25eth0")}:8080/`))).toEqual(["url-host"]);
+      expect(rules(plainUrl(`${ipv6("fe80", "", "1%eth-0_1~a")}/`))).toEqual(["url-host"]);
+      expect(rules(plainUrl(`${ipv6("2001", "db8", "", "1")}/`))).toEqual(["url-host"]);
+      expect(rules(plainUrl(`${ipv6("2001", "DB8", "", "1")}:9000/api`))).toEqual(["url-host"]);
+      expect(rules(plainUrl(`${ipv6("", "1%eth0")}/`))).toEqual(["url-host"]);
+      expect(rules(`//${ipv6("2001", "db8", "", "1")}/x`)).toEqual(["url-host"]);
+      expect(rules(`//${ipv6("fe80", "", "1%eth0")}/x`)).toEqual(["url-host"]);
+      expect(rules("//[note] and // [2001:db8::1]")).toEqual([]);
+    });
+
+    it("is not bypassed by IPv6 suffixes, userinfo before IPv6, percent-encoded hosts, or IPv4 subdomains", () => {
+      expect(rules(plainUrl(`[::1].${foreignHost()}/`))).toEqual(["url-host"]);
+      expect(rules(plainUrl(`user:pw@${ipv6("2001", "db8", "", "1")}/`))).toEqual(["url-host"]);
+      expect(rules(url(`${"evil"}%2e${"net"}`))).toEqual(["url-host"]);
+      expect(rules(url(`sub.${ip(127, 0, 0, 1)}`))).toEqual(["url-host"]);
+      expect(rules(url("github.com", "/dongitran/evalctl/../../other/repo"))).toEqual(["url-host"]);
     });
   });
 
