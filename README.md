@@ -37,7 +37,7 @@ Run `evalctl <command> --help` for the full option list.
 | Command | What it does |
 | --- | --- |
 | `login [--email EMAIL] [--password-stdin]` | Create and save an API token. The scope defaults to `read_write`; pass `--scope read` for read-only access. Set a label and expiry with `--label`, `--ttl-hours` or `--ttl-s`, and `--idle-s`. |
-| `logout` | Revoke the current token and clear the saved login. |
+| `logout [--local]` | Revoke the current token and clear the saved login. Pass `--local` to clear the local login without contacting the server. |
 | `whoami` | Show the active identity, scope, and permissions. |
 | `doctor` | Check Node.js, config file permissions, server health, and authentication. |
 | `twins` | List server-provided twins, families, lanes, and voices. |
@@ -105,7 +105,7 @@ Global options work before or after a command or subcommand.
 
 By default, configuration lives at `$XDG_CONFIG_HOME/evalctl/config.json` or `~/.config/evalctl/config.json`. On Windows it uses `%APPDATA%\evalctl\config.json`. Config and state files are written atomically with mode `0600` on POSIX. Keep `.evalctl-state.json` in your project's `.gitignore`.
 
-The client sends saved tokens only to the server origin that issued them and refuses HTTP redirects. Login warns when you use plain HTTP outside loopback because credentials would cross the network in cleartext. Output files are checked for symbolic links, and the config file and its folder must not be links. A token you set yourself in `EVALCTL_TOKEN` is sent to whichever server the command contacts, so set it only for a server you trust. Prefer `--scope read` for tokens used by automation that only reads. See [SECURITY.md](SECURITY.md) for vulnerability reporting.
+The client sends saved tokens only to the server origin that issued them and refuses HTTP redirects. Login, `doctor`, and authenticated requests warn when you use plain HTTP outside loopback because credentials would cross the network in cleartext. Output files are checked for symbolic links, and the config file and its folder must not be links. A token you set yourself in `EVALCTL_TOKEN` is sent to whichever server the command contacts, so set it only for a server you trust. Prefer `--scope read` for tokens used by automation that only reads. See [SECURITY.md](SECURITY.md) for vulnerability reporting.
 
 ### Environment variables
 

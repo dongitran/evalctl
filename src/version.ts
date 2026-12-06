@@ -12,3 +12,4 @@ function readVersion(): string {
 
 export const VERSION: string = readVersion();
 export const PROGRAM = "evalctl";
+export const PROTOCOL_VERSION = 1;

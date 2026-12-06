@@ -2,8 +2,8 @@ import { closeSync, constants, fstatSync, openSync, readFileSync, type Stats } f
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { CliError, EXIT_AUTH, EXIT_RUNTIME, EXIT_VALIDATION } from "./errors.js";
-import { O_NOFOLLOW_SAFE, tryLstat, writeFileAtomic } from "./fsutil.js";
-import { errorMessage, isObject, nonEmptyString, type JsonObject } from "./util.js";
+import { O_NOFOLLOW_SAFE, O_NONBLOCK_SAFE, tryLstat, writeFileAtomic } from "./fsutil.js";
+import { errorMessage, isObject, nonEmptyString, oneLine, type JsonObject } from "./util.js";
 
 export const ENV_SERVER = "EVALCTL_SERVER";
 export const ENV_TOKEN = "EVALCTL_TOKEN";
@@ -34,6 +34,13 @@ export function normalizeServerUrl(raw: string | null | undefined): string {
   if (text === "") {
     throw new CliError(`Server URL is not configured. Pass --server URL, set ${ENV_SERVER}, or run 'login'.`, {
       exitCode: EXIT_AUTH,
+    });
+  }
+  // WHATWG `new URL` silently strips ASCII tabs and line breaks; reject embedded control characters explicitly.
+  // eslint-disable-next-line no-control-regex -- rejecting control characters in URLs is intentional
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(text)) {
+    throw new CliError(`Invalid server URL ${JSON.stringify(oneLine(redactUrl(text)))}; expected http(s)://host[:port]`, {
+      exitCode: EXIT_VALIDATION,
     });
   }
   const authority = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/i.exec(text)?.[1] ?? "";
@@ -168,8 +175,8 @@ export function loadConfig(path: string): JsonObject {
   }
   let data: unknown;
   try {
-    // Opened without following a link and judged by what was actually opened, so a swap after the checks above changes nothing.
-    const fd = openSync(path, constants.O_RDONLY | O_NOFOLLOW_SAFE);
+    // Opened without following a link or blocking on a swapped FIFO, then judged by what was actually opened.
+    const fd = openSync(path, constants.O_RDONLY | O_NOFOLLOW_SAFE | O_NONBLOCK_SAFE);
     try {
       if (!fstatSync(fd).isFile()) {
         throw new CliError(`Config path ${path} is not a regular file`, { exitCode: EXIT_RUNTIME });

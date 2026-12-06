@@ -64,7 +64,7 @@ describe("normalizeServerUrl", () => {
     expect(err.message).not.toContain("secret-pw");
   });
 
-  it.each(["ftp://eval.example.com", "eval.example.com", "http://", "https:///x", "http://eval.example.com:99999", "not a url"])(
+  it.each(["ftp://eval.example.com", "eval.example.com", "http://", "https:///x", "http://eval.example.com:99999", "not a url", "https://eval.example.com/a\nb", "https://eval.example.com/a\tb"])(
     "rejects the invalid URL %j",
     (raw) => {
       expect(thrown(() => normalizeServerUrl(raw)).exitCode).toBe(EXIT_VALIDATION);
