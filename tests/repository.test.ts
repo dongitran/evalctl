@@ -9,6 +9,7 @@ import { ENV_CONFIG, ENV_SERVER, ENV_TOKEN } from "../src/config.js";
 import { EXIT_AUTH, EXIT_CONFLICT, EXIT_OK, EXIT_RUN_FAILED, EXIT_RUNTIME, EXIT_VALIDATION } from "../src/errors.js";
 import { ENV_AUTO_UPDATE, ENV_UPDATE_INTERVAL } from "../src/self-update/policy.js";
 import { ENV_NPM_REGISTRY } from "../src/self-update/registry.js";
+import { ENV_SKILL_SYNC } from "../src/skills/sync.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (path: string): string => readFileSync(join(root, path), "utf8");
@@ -130,12 +131,14 @@ describe("documentation", () => {
     expect(text).toContain("never the matched text");
   });
 
-  it("documents the token and auto-update rules where a security reader looks", () => {
+  it("documents the token, auto-update, and skill-sync rules where a security reader looks", () => {
     const text = read("SECURITY.md");
     expect(text).toContain("EVALCTL_TOKEN");
     expect(text).toContain("bound to the server origin");
     expect(text).toContain("EVALCTL_AUTO_UPDATE");
     expect(text).toContain("--ignore-scripts");
+    expect(text).toContain(ENV_SKILL_SYNC);
+    expect(text).toContain("bin/postinstall.mjs");
   });
 });
 
@@ -197,6 +200,7 @@ describe("agent skill", () => {
       ENV_AUTO_UPDATE,
       ENV_UPDATE_INTERVAL,
       ENV_NPM_REGISTRY,
+      ENV_SKILL_SYNC,
     ]) {
       expect(skill, envVar).toContain(envVar);
     }

@@ -1,6 +1,6 @@
 ---
 name: evalctl
-description: Use when authenticating, running diagnostics, authoring, validating, diffing, or exporting evaluation scenario YAML files, managing screen captures, launching or monitoring evaluation runs, troubleshooting ETag or validation conflicts, managing API tokens, or checking/applying evalctl CLI updates.
+description: Use when authenticating, running diagnostics, authoring, validating, diffing, or exporting evaluation scenario YAML files, managing screen captures, launching or monitoring evaluation runs, troubleshooting ETag or validation conflicts, managing API tokens, checking/applying evalctl CLI updates, or syncing the bundled evalctl skill.
 ---
 
 # evalctl
@@ -21,9 +21,11 @@ Zero-dependency Node.js (>=22) CLI for authoring evaluation scenarios, managing 
    - Config files, config directories, and output targets must not be symbolic links, and relative output paths cannot escape their target directory via `..`.
 6. **Global options work before or after any command or subcommand:** `--server URL`, `--config PATH`, `--json`, `--dry-run`, `-V`/`--version`, `-h`/`--help` (or `evalctl help [command]`). Run `evalctl <command> --help` for exhaustive flag details.
 7. **Account for automatic CLI updates.** Writable global installs (`npm`, `pnpm`, `yarn`, `bun`, `volta` on default registry) check every 60 minutes (state in `$XDG_CONFIG_HOME/evalctl/update-state.json` or `~/.config/evalctl/update-state.json`, `%APPDATA%\evalctl\update-state.json` on Windows; unaffected by `EVALCTL_CONFIG`), install newer stable releases with `--ignore-scripts` (where supported; `npm_config_ignore_scripts=true` enforced), and re-exec once (`EVALCTL_SELF_UPDATE_REEXEC=1`); notices go to stderr so `--json` stdout stays pure.
-   - Pre-command checks skip automatically on `CI`, `NO_UPDATE_NOTIFIER`, `NODE_ENV=test`, `--dry-run`, `--version`/`--help`, `login`/`logout`/`tokens revoke*`/`self-update`, `local`/`npx` runs, or `EVALCTL_AUTO_UPDATE=off` (`notify` warns on stderr only).
+   - Pre-command checks skip automatically on `CI`, `NO_UPDATE_NOTIFIER`, `NODE_ENV=test`, `--dry-run`, `--version`/`--help`, `login`/`logout`/`tokens revoke*`/`self-update`/`skill sync`, `local`/`npx` runs, or `EVALCTL_AUTO_UPDATE=off` (`notify` warns on stderr only).
    - Override interval with `EVALCTL_UPDATE_INTERVAL_MINUTES` (`0` checks every command) and registry with `EVALCTL_NPM_REGISTRY` (HTTPS outside loopback; precedence: env > `$HOME/.npmrc` > `https://registry.npmjs.org`; `npm_config_registry` is ignored).
    - Inspect status without mutating state via `evalctl self-update --check --json`, or update manually with `evalctl self-update --json` (failed checks back off 15m; failed installs back off 24h per version).
+8. **Account for automatic global skill sync.** Global installs (`postinstall`), automatic or manual `self-update`, and cached global CLI runs automatically sync the bundled `skills/evalctl/SKILL.md` into existing global coding-agent skill directories (writing only when an agent's global configuration root already exists and preserving leaf symbolic links).
+   - Automatic sync skips in CI, tests, `sudo` root sessions, `local`/`npx`/`dlx`/`bunx` runs, or when `EVALCTL_SKILL_SYNC=off` (`0`/`false`/`no`/`never`/`disabled`) is set; cached runtime runs also skip `--dry-run`, `self-update`, and `skill sync`, and store cache in `skill-sync-state.json` beside `update-state.json`. Manual `evalctl skill sync` (with optional repeatable `--dir PATH` and `--dry-run`) still runs.
 
 ## Preflight & Authentication
 
@@ -58,6 +60,7 @@ printf '%s\n' "$EVAL_PASSWORD" | evalctl login \
 | | `tokens list`, `tokens revoke <id>`, `tokens revoke-all` | `revoke <id\|current>` clears saved login when revoking current saved token; `revoke-all --yes` |
 | | `whoami` / `doctor` / `twins` | Diagnostics, scope/permissions, and valid twins/families/lanes/voices |
 | | `self-update [--check]` | Check registry for a newer stable release and install for global installs (`--check` / `--dry-run` inspect only) |
+| | `skill sync [--dir PATH]` | Sync bundled `SKILL.md` into existing global coding-agent skill directories (repeatable `--dir PATH`; supports `--dry-run`) |
 | **Scenarios** | `list` | `--origin git\|server\|all`, `--status active\|archived\|all`, `--twin`, `--family`, `--tag`, `-q/--search` |
 | | `show <id>` | `--yaml` prints canonical YAML only (ignored under `--json`, where YAML is in `yaml_text`) |
 | | `new <id>` | `--template NAME`, `--twin TWIN`, `--title TEXT`, `--out PATH`, `--force` |
@@ -198,7 +201,8 @@ Always check the **process exit code first**, not `json.ok`: several commands (`
 | `run` (launched / `--wait`) | No wait (`0`): `{ ok: true, preview, request }`; settled (`0`/`5`): `{ ok, preview, request, result }`; timeout (`5`) / `SIGINT` (`1`) / poll error (`1`/`3`): `{ ok: false, error, timed_out?\|interrupted?, request_id, message, preview, request, result, exit_code }`. Use `request.id` (always present once launched). |
 | `status <id>` | Request: `{ id, revision, place, items: [{ key, state, verdict, ci, reason, report: { run } \| null }], parts, overlap? }`; run: `{ run: { id, lane, status, summary }, cases: [{ id, verdict, duration_s, title }] }` |
 | `self-update [--check]` | `{ ok, package, installed, latest, update_available, check_only, dry_run?, policy, install: { kind, package_directory, prefix, writable, detail }, registry, registry_error?, check_error?, state_path, manual_command, outcome }` |
-| CLI / HTTP errors | `{ ok: false, error, message, exit_code, ...server_fields }` (set `EVALCTL_DEBUG=1` for internal stack traces and `[self-update]` traces for skipped checks/state errors on stderr) |
+| `skill sync [--dir PATH]` | `{ ok, version, source_path, sha256?, dry_run, skipped_reason?, summary: { created, updated, unchanged, would_create, would_update, skipped, errors }, results: [{ skills_dir, agents, path, status, reason? }] }` (exit `0` when `ok`; `1` with this document on bundled skill error or `summary.errors > 0`; `2` with CLI error JSON on invalid `--dir`) |
+| CLI / HTTP errors | `{ ok: false, error, message, exit_code, ...server_fields }` (set `EVALCTL_DEBUG=1` for internal stack traces and `[self-update]` / `[skill-sync]` traces on stderr) |
 
 ## Subtle Traps & Edge Cases
 

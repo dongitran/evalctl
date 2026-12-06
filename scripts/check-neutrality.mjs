@@ -79,6 +79,41 @@ const IGNORE_LINES = new Set([
   `.${joined(["cur", "sor"])}rules`,
 ]);
 
+// The exact files that declare global agent skill directories and config-dir overrides.
+// Only exact allowlisted tokens are masked inside these files; every other structural and denylist rule still applies.
+export const SKILL_TARGET_FILES = new Set([
+  "src/skills/targets.ts",
+  "dist/skills/targets.js",
+  "dist/skills/targets.d.ts",
+  "tests/skills/targets.test.ts",
+]);
+
+export const SKILL_TARGET_TOKENS = [
+  // Environment variable names
+  ["OPEN", "CODE", "_CONFIG_DIR"],
+  ["CLA", "UDE", "_CONFIG_DIR"],
+  ["CUR", "SOR", "_CONFIG_DIR"],
+  ["GEM", "INI", "_CLI_HOME"],
+  ["CO", "PILOT", "_HOME"],
+  ["CO", "DEX", "_HOME"],
+  ["GR", "OK", "_HOME"],
+  // Directory and agent identifier tokens
+  ["anti", "gravity"],
+  ["wind", "surf"],
+  ["open", "code"],
+  ["co", "pilot"],
+  ["co", "deium"],
+  ["cla", "ude"],
+  ["cur", "sor"],
+  ["gem", "ini"],
+  ["co", "dex"],
+  ["gr", "ok"],
+]
+  .map(joined)
+  .sort((a, b) => b.length - a.length);
+
+const SKILL_TARGET_TOKEN_RE = new RegExp(`\\b(?:${SKILL_TARGET_TOKENS.join("|")})\\b`, "gi");
+
 const IPV4_RE = /(?<![\d.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?!\d)(?!\.\d)/g;
 // Bracketed IPv6 literals (with optional RFC 6874 zone ID) keep hex address chars separate from zone ID chars to
 // avoid overlapping character ranges and backtracking; the negative lookbehind keeps scheme matching linear-time.
@@ -180,9 +215,10 @@ function inside(index, ranges) {
 }
 
 /** Structural rules over one text; `path` and line numbers are for reporting only. */
-export function scanText(text, path) {
+export function scanText(text, path, { aiText = text } = {}) {
   const findings = [];
   const lines = text.split(/\r\n|\n|\r/);
+  const aiLines = aiText === text ? lines : aiText.split(/\r\n|\n|\r/);
   lines.forEach((content, index) => {
     const line = index + 1;
     for (const match of content.matchAll(IPV4_RE)) {
@@ -265,7 +301,7 @@ export function scanText(text, path) {
     for (const token of tokens) {
       findings.push(finding("token-like", path, line, token));
     }
-    if (aiMentioned(content)) {
+    if (aiMentioned(aiLines[index] ?? "")) {
       findings.push(finding("ai-attribution", path, line, "AI tool name or co-author trailer"));
     }
   });
@@ -535,6 +571,34 @@ function withoutIgnoreLines(path, text) {
     .join("\n");
 }
 
+function isAdjacentBoundaryBlock(ch) {
+  if (ch === "") {
+    return false;
+  }
+  const folded = fold(ch);
+  return folded === "" || /\w/.test(folded);
+}
+
+/**
+ * Replaces exact allowlisted skill-target directory and environment-variable tokens with a neutral ASCII
+ * placeholder inside `SKILL_TARGET_FILES` only, preserving line numbers and leaving obfuscated spellings,
+ * trailers, and all other rules intact.
+ */
+export function maskSkillTargetTokens(path, text) {
+  const normalized = String(path).replaceAll("\\", "/");
+  if (!SKILL_TARGET_FILES.has(normalized)) {
+    return text;
+  }
+  return text.replace(SKILL_TARGET_TOKEN_RE, (match, offset, source) => {
+    const prev = [...source.slice(Math.max(0, offset - 2), offset)].at(-1) ?? "";
+    const next = [...source.slice(offset + match.length, offset + match.length + 2)][0] ?? "";
+    if (isAdjacentBoundaryBlock(prev) || isAdjacentBoundaryBlock(next)) {
+      return match;
+    }
+    return "skilltarget";
+  });
+}
+
 function scanFileSet(files, { patterns, structural }) {
   const findings = [];
   for (const file of files) {
@@ -565,11 +629,16 @@ function scanFileSet(files, { patterns, structural }) {
       continue;
     }
     const text = withoutIgnoreLines(file.path, decoded);
+    const masked = maskSkillTargetTokens(file.path, text);
     if (structural) {
-      findings.push(...(file.path.split("/").pop() === "package-lock.json" ? scanLockfile(text, shown) : scanText(text, shown)));
+      findings.push(
+        ...(file.path.split("/").pop() === "package-lock.json"
+          ? scanLockfile(text, shown)
+          : scanText(text, shown, { aiText: masked })),
+      );
     }
     if (patterns.length > 0) {
-      findings.push(...scanDenylist(text, patterns, shown));
+      findings.push(...scanDenylist(masked, patterns, shown));
     }
   }
   return findings;
@@ -583,13 +652,28 @@ function readGitLog(root) {
     .map((record) => ({ id: record.split("\n", 1)[0].trim(), text: record }));
 }
 
+function historyRuleScope(path) {
+  const normalized = path.replaceAll("\\", "/");
+  if (SKILL_TARGET_FILES.has(normalized)) {
+    return "skill-target";
+  }
+  const base = normalized.split("/").pop();
+  if (base === ".gitignore") {
+    return "gitignore";
+  }
+  if (base === "package-lock.json") {
+    return "lockfile";
+  }
+  return "strict";
+}
+
 /**
  * Every version of every file in history: the paths and modes of all changes on every ref, and each distinct file
- * content once, labelled with the path it first appeared at.
+ * content once per applicable rule scope (with any strict path dominating exempt scopes).
  */
 function historyFiles(root) {
   const changes = git(root, ["log", "--all", "-m", "--no-renames", "--raw", "--no-abbrev", "--format=", "-z"]).split("\0").filter(Boolean);
-  const pathOf = new Map();
+  const scopesBySha = new Map();
   const links = new Set();
   const names = new Set();
   for (let at = 0; at + 1 < changes.length; at += 2) {
@@ -600,8 +684,14 @@ function historyFiles(root) {
       continue;
     }
     names.add(path);
-    if (!pathOf.has(newSha)) {
-      pathOf.set(newSha, path);
+    let scopes = scopesBySha.get(newSha);
+    if (scopes === undefined) {
+      scopes = new Map();
+      scopesBySha.set(newSha, scopes);
+    }
+    const scope = historyRuleScope(path);
+    if (!scopes.has(scope)) {
+      scopes.set(scope, path);
     }
     if (newMode === "120000") {
       links.add(newSha);
@@ -623,13 +713,23 @@ function historyFiles(root) {
       const start = end + 1;
       const content = batch.subarray(start, start + Number(size));
       offset = start + Number(size) + 1;
-      const path = pathOf.get(sha) ?? `blob ${sha.slice(0, 7)}`;
-      files.push({
-        path,
-        shownAs: `git history ${path} (blob ${sha.slice(0, 7)})`,
-        ...(links.has(sha) ? { symlink: true } : {}),
-        read: () => content,
-      });
+      const scopes = scopesBySha.get(sha);
+      let paths;
+      if (!scopes || scopes.size === 0) {
+        paths = [`blob ${sha.slice(0, 7)}`];
+      } else if (scopes.has("strict")) {
+        paths = [scopes.get("strict")];
+      } else {
+        paths = [...scopes.values()];
+      }
+      for (const path of paths) {
+        files.push({
+          path,
+          shownAs: `git history ${path} (blob ${sha.slice(0, 7)})`,
+          ...(links.has(sha) ? { symlink: true } : {}),
+          read: () => content,
+        });
+      }
     }
   }
   return { files, names: [...names] };

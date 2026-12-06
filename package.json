@@ -1,6 +1,6 @@
 {
   "name": "evalctl",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "Zero-dependency CLI for direct evaluation scenario authoring and run orchestration",
   "type": "module",
   "bin": {
@@ -8,6 +8,8 @@
   },
   "files": [
     "dist",
+    "bin/postinstall.mjs",
+    "skills/evalctl/SKILL.md",
     "README.md",
     "LICENSE"
   ],
@@ -26,6 +28,7 @@
     "verify:package": "node scripts/verify-package.mjs",
     "neutrality": "node scripts/check-neutrality.mjs",
     "prepare": "husky",
+    "postinstall": "node bin/postinstall.mjs",
     "prepack": "npm run build",
     "prepublishOnly": "npm run typecheck && npm run lint && npm run test:ci && npm run neutrality -- --history && npm run verify:package && npm run neutrality -- --tarball"
   },

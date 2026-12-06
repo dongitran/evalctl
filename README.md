@@ -45,6 +45,7 @@ Run `evalctl <command> --help` for the full option list.
 | `tokens revoke <token-id>` | Revoke one token by ID. |
 | `tokens revoke-all [--yes]` | Revoke all tokens for the account. |
 | `self-update [--check]` | Check the npm registry for a newer stable release and install it for writable global installs, or inspect availability without modifying state with `--check`. |
+| `skill sync [--dir PATH]` | Sync the bundled `SKILL.md` into existing global coding-agent skill directories. Repeat `--dir PATH` to target specific directories instead of auto-detection; supports `--dry-run` and `--json`. |
 
 ### Scenarios and revisions
 
@@ -112,7 +113,7 @@ Automatic pre-command checks are skipped when:
 
 - `EVALCTL_AUTO_UPDATE=off` or `NO_UPDATE_NOTIFIER` is set
 - Running in CI (`CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `TF_BUILD`, `JENKINS_URL`, `CIRCLECI`) or tests (`NODE_ENV=test`, `VITEST`)
-- `--dry-run`, `--version`, `--help`, or auth/update commands (`login`, `logout`, `tokens revoke`, `tokens revoke-all`, `self-update`) run
+- `--dry-run`, `--version`, `--help`, or auth/update/skill commands (`login`, `logout`, `tokens revoke`, `tokens revoke-all`, `self-update`, `skill sync`) run
 
 Update cache lives at `$XDG_CONFIG_HOME/evalctl/update-state.json` or `~/.config/evalctl/update-state.json` (`%APPDATA%\evalctl\update-state.json` on Windows), with sibling lock files (`update.lock`, `update.lock.reap`) in that directory, written with mode `0600` in a `0700` directory (`EVALCTL_CONFIG` does not relocate update state). Registry lookup uses `EVALCTL_NPM_REGISTRY`, then `registry=` in `$HOME/.npmrc`, defaulting to `https://registry.npmjs.org`.
 
@@ -132,7 +133,8 @@ The client sends saved tokens only to the server origin that issued them and ref
 | `EVALCTL_AUTO_UPDATE` | Controls automatic pre-command updates: `on` (default), `notify` (warn on standard error only), or `off` (disable automatic checks; manual `self-update` still runs). |
 | `EVALCTL_UPDATE_INTERVAL_MINUTES` | Minutes between cached automatic update checks (default `60`; `0` checks every eligible command; invalid or negative values fall back to `60`). |
 | `EVALCTL_NPM_REGISTRY` | Overrides the npm registry URL for update checks and installs (used before `$HOME/.npmrc` and `https://registry.npmjs.org`; requires HTTPS outside loopback). |
-| `EVALCTL_DEBUG` | When set, an unexpected internal error also prints its stack trace to standard error, and skipped automatic checks or state-write errors log `[self-update]` traces to standard error. |
+| `EVALCTL_SKILL_SYNC` | Controls automatic global skill sync on global installs, updates, and CLI runs: enabled by default; set to `off`, `0`, or `false` (also `no`, `never`, `disabled`) to disable automatic syncing (manual `evalctl skill sync` still runs). |
+| `EVALCTL_DEBUG` | When set, an unexpected internal error also prints its stack trace to standard error, and skipped automatic checks or state-write errors log `[self-update]` or `[skill-sync]` traces to standard error. |
 
 ## Exit codes
 
@@ -145,11 +147,24 @@ The client sends saved tokens only to the server origin that issued them and ref
 | 4 | Revision conflict, missing ETag, or another resource conflict |
 | 5 | Evaluation failed or the wait timed out |
 
-Server responses map to these codes by HTTP status: 401 and 403 give 3; 409 and 428 give 4; 400 and 422 give 2; every other failure, including 429 and 5xx, gives 1. A `429` with a short `Retry-After` is retried a few times first; a longer wait is reported at once with the number of seconds. A missing server address counts as an authentication problem (3), because nothing can be signed in without one. Under `--json`, CLI and HTTP errors emit `{ ok: false, error, message, exit_code }`, while structured-result commands (`doctor`, validation 422 responses, and `run` preview/wait outcomes) emit their command-specific JSON documents alongside the non-zero exit code.
+Server responses map to these codes by HTTP status: 401 and 403 give 3; 409 and 428 give 4; 400 and 422 give 2; every other failure, including 429 and 5xx, gives 1. A `429` with a short `Retry-After` is retried a few times first; a longer wait is reported at once with the number of seconds. A missing server address counts as an authentication problem (3), because nothing can be signed in without one. Under `--json`, CLI and HTTP errors emit `{ ok: false, error, message, exit_code }`, while structured-result commands (`doctor`, `self-update`, `skill sync`, validation 422 responses, and `run` preview/wait outcomes) emit their command-specific JSON documents alongside the non-zero exit code.
 
 ## Agent skill
 
-An Agent Skills guide for automated coding agents using `evalctl` lives at [skills/evalctl/SKILL.md](skills/evalctl/SKILL.md). Install it with:
+An Agent Skills guide for automated coding agents using `evalctl` lives at [skills/evalctl/SKILL.md](skills/evalctl/SKILL.md) and ships inside the published npm package.
+
+For global installations, `evalctl` automatically syncs the bundled `skills/evalctl/SKILL.md` on install (`postinstall`), after automatic or manual `self-update`, and on cached global CLI runs (storing cache state in `skill-sync-state.json` beside `update-state.json`) into the global skill directories of already-installed coding agents on Linux, macOS, WSL (`$HOME` only), and Windows. Syncing writes into an agent's global skill directory only when that agent's global configuration root already exists (never creating folders for uninstalled tools), preserves existing per-skill symbolic links, skips automatically in CI, tests, `sudo` root sessions, local checkouts, and ephemeral runner caches (`npx`, `dlx`, `bunx`) — with cached runtime sync also skipping `--dry-run`, `self-update`, and `skill sync` — and never fails an install or update.
+
+Preview or run synchronization manually, or disable automatic syncing:
+
+```sh
+evalctl skill sync --dry-run
+evalctl skill sync
+evalctl skill sync --dir PATH
+EVALCTL_SKILL_SYNC=off npm i -g evalctl
+```
+
+You can also install the skill directly with:
 
 ```sh
 npx skills add dongitran/evalctl

@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { posix as posixPath, win32 as win32Path } from "node:path";
 import { tryLstat } from "../fsutil.js";
 import { errOut } from "../output.js";
+import { syncAfterSelfUpdate } from "../skills/postinstall.js";
 import { errorMessage, nonEmptyString, utcNowIso } from "../util.js";
 import { PROGRAM, VERSION } from "../version.js";
 import {
@@ -104,6 +105,7 @@ export interface SelfUpdateRuntime {
   readonly modulePath?: string;
   readonly notice: (line: string) => void;
   readonly currentVersion: string;
+  readonly syncSkills?: (packageDirectory: string, version: string) => void;
 }
 
 export interface SelfUpdateOptions {
@@ -159,6 +161,7 @@ function resolveRuntime(overrides?: Partial<SelfUpdateRuntime>): SelfUpdateRunti
     ...(overrides?.modulePath === undefined ? {} : { modulePath: overrides.modulePath }),
     notice: overrides?.notice ?? ((line: string) => errOut(`${PROGRAM}: ${line}`)),
     currentVersion: overrides?.currentVersion ?? VERSION,
+    ...(overrides?.syncSkills === undefined ? {} : { syncSkills: overrides.syncSkills }),
   };
 }
 
@@ -276,7 +279,7 @@ function maybeNotifyOnce(
 }
 
 type PostInstallVerification =
-  | { readonly ok: true; readonly entryPath: string }
+  | { readonly ok: true; readonly entryPath: string; readonly packageDirectory: string }
   | { readonly ok: false; readonly reason: string };
 
 function verifyInstalledPackage(
@@ -312,7 +315,7 @@ function verifyInstalledPackage(
 
   const verifiedReal = resolveVerifiedEntryPath(found.directory);
   if (verifiedReal !== undefined) {
-    return { ok: true, entryPath: verifiedReal };
+    return { ok: true, entryPath: verifiedReal, packageDirectory: found.directory };
   }
 
   if (hasCustomReadManifest) {
@@ -324,10 +327,10 @@ function verifyInstalledPackage(
     if (inside) {
       if (runtime.exists !== undefined) {
         if (runtime.exists(candidate)) {
-          return { ok: true, entryPath: candidate };
+          return { ok: true, entryPath: candidate, packageDirectory: found.directory };
         }
       } else if (tryLstat(found.directory) === undefined) {
-        return { ok: true, entryPath: candidate };
+        return { ok: true, entryPath: candidate, packageDirectory: found.directory };
       }
     }
   }
@@ -626,6 +629,26 @@ export async function runSelfUpdate(
       }
 
       verifiedEntryPath = verified.entryPath;
+      try {
+        if (runtime.syncSkills !== undefined) {
+          runtime.syncSkills(verified.packageDirectory, latest);
+        } else {
+          syncAfterSelfUpdate(
+            { packageDirectory: verified.packageDirectory, version: latest },
+            {
+              env: runtime.env,
+              platform: runtime.platform,
+              homeDirectory: runtime.homeDirectory,
+              stateDir: runtime.stateDir,
+              now: runtime.now,
+              inspectStateDir: runtime.inspectStateDir,
+              notice: runtime.notice,
+            },
+          );
+        }
+      } catch (err) {
+        debugLog(runtime, `skill sync after update failed: ${errorMessage(err)}`);
+      }
       const finishedAt = utcNowIso(runtime.now());
       tryPatchUpdateState(
         statePath,
