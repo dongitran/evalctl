@@ -2,7 +2,7 @@ import { basename, resolve } from "node:path";
 import type { CommandContext, CommandSpec } from "../context.js";
 import { CliError, EXIT_OK, EXIT_VALIDATION } from "../errors.js";
 import { readUtf8File } from "../fsutil.js";
-import { displayText, emitJson, errOut, formatTable, out, outRaw, printValidationIssues } from "../output.js";
+import { displayText, emitJson, formatTable, out, outRaw, printValidationIssues, printValidationMessage } from "../output.js";
 import { asArray, hasDisallowedControls, isObject, stringList } from "../util.js";
 import { authoringBody, confirmAction, isScreenName, MAX_SCREEN_BYTES, yes } from "./common.js";
 
@@ -84,16 +84,12 @@ async function upload(ctx: CommandContext): Promise<number> {
   });
   if (ctx.global.json) {
     emitJson(body);
+  } else if (status === 422) {
+    printValidationMessage(body, "Screen validation failed");
   } else {
     printValidationIssues(body);
-    if (status === 422) {
-      if (body["message"]) {
-        errOut(displayText(body["message"]));
-      }
-    } else {
-      const sha = displayText(body["sha256"]).slice(0, 12);
-      out(`Uploaded ${name} (rev ${displayText(body["current_rev"])}, ${displayText(body["size_bytes"])} bytes, sha256=${sha})`);
-    }
+    const sha = displayText(body["sha256"]).slice(0, 12);
+    out(`Uploaded ${name} (rev ${displayText(body["current_rev"])}, ${displayText(body["size_bytes"])} bytes, sha256=${sha})`);
   }
   return status === 422 ? EXIT_VALIDATION : EXIT_OK;
 }
@@ -108,8 +104,10 @@ async function remove(ctx: CommandContext): Promise<number> {
     }
     return EXIT_OK;
   }
+  const client = ctx.client();
+  client.assertAuthenticated();
   await confirmAction(ctx, `Delete server screen '${name}'? [y/N]: `, `Aborted delete for screen ${name}.`);
-  const { body } = await ctx.client().request("DELETE", screenPath(name));
+  const { body } = await client.request("DELETE", screenPath(name));
   if (ctx.global.json) {
     emitJson(body);
   } else {

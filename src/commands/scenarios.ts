@@ -5,8 +5,8 @@ import { splitLinesKeepEnds, unifiedDiff } from "../diff.js";
 import { CliError, EXIT_CONFLICT, EXIT_OK, EXIT_VALIDATION } from "../errors.js";
 import { checkOutputPath, readUtf8File, resolveOutputPath, writeFileAtomic } from "../fsutil.js";
 import {
-  displayText, emitJson, errOut, formatTable, formatTimestamp, hashImpactChanges, out, outRaw,
-  printHashImpactBanner, printValidationIssues,
+  displayText, emitJson, formatTable, formatTimestamp, hashImpactChanges, out, outRaw,
+  printHashImpactBanner, printValidationIssues, printValidationMessage,
 } from "../output.js";
 import {
   lookupSidecar, recordScenarioAction, resolveEtagForAction, sidecarPath, SIDECAR_FILENAME, updateSidecar,
@@ -14,24 +14,13 @@ import {
 import { asArray, asObject, errorMessage, isObject, nonEmptyString, stringList, type JsonObject } from "../util.js";
 import { peekScenarioId, renderTemplateYaml } from "../yaml-text.js";
 import {
-  ack, acknowledgedWarnings, authoringBody, confirmAction, isReservedScenarioId, isScenarioId, isScreenName,
-  MAX_SCENARIO_BYTES, originChoices, statusChoices, yes,
+  ack, acknowledgedWarnings, authoringBody, confirmAction, isScenarioId, isScreenName,
+  MAX_SCENARIO_BYTES, originChoices, requireScenarioId, statusChoices, yes,
 } from "./common.js";
 
 const SCENARIOS = "/api/scenarios";
 const allowValidation = [422];
-
-function requireId(value: unknown): string {
-  if (typeof value === "string" && isReservedScenarioId(value)) {
-    throw new CliError(`'${value}' is a reserved name and cannot be a scenario ID.`, { exitCode: EXIT_VALIDATION });
-  }
-  if (!isScenarioId(value)) {
-    throw new CliError("Use a scenario ID of 2–41 lowercase letters, digits or hyphens starting with a letter.", {
-      exitCode: EXIT_VALIDATION,
-    });
-  }
-  return value;
-}
+const requireId = requireScenarioId;
 
 function scenarioPath(id: string): string {
   return `${SCENARIOS}/${encodeURIComponent(id)}`;
@@ -119,7 +108,11 @@ async function scaffold(ctx: CommandContext): Promise<number> {
     throw new CliError(message, { exitCode: EXIT_VALIDATION });
   }
   const defaultTwin = nonEmptyString(meta["default_twin"]);
-  const twin = nonEmptyString(ctx.opt("twin")) ?? defaultTwin;
+  const rawTwin = ctx.opt("twin");
+  if (rawTwin !== undefined && nonEmptyString(rawTwin) === undefined) {
+    throw new CliError("--twin must not be empty.", { exitCode: EXIT_VALIDATION });
+  }
+  const twin = nonEmptyString(rawTwin) ?? defaultTwin;
   if (twin === undefined) {
     throw new CliError("The server did not specify a default twin. Pass --twin TWIN.", { exitCode: EXIT_VALIDATION });
   }
@@ -149,7 +142,11 @@ interface PullTarget {
 }
 
 function pullDestination(ctx: CommandContext, id: string): PullTarget {
-  const dir = resolve(ctx.io.cwd, ctx.opt("dir") ?? ".");
+  const rawDir = ctx.opt("dir");
+  if (rawDir !== undefined && (rawDir.trim() === "" || rawDir.includes("\0"))) {
+    throw new CliError(`Invalid directory path: ${JSON.stringify(rawDir)}`, { exitCode: EXIT_VALIDATION });
+  }
+  const dir = resolve(ctx.io.cwd, rawDir ?? ".");
   const path = resolveOutputPath(dir, ctx.opt("out") ?? `${id}.yaml`);
   if (basename(path).toLowerCase() === SIDECAR_FILENAME) {
     throw new CliError(`Choose a YAML file path separate from ${SIDECAR_FILENAME}.`, { exitCode: EXIT_VALIDATION });
@@ -229,6 +226,8 @@ async function pull(ctx: CommandContext): Promise<number> {
     }
     if (!ctx.global.dryRun && result.scenario["origin"] === "server") {
       out(`Rev ${displayText(result.scenario["current_rev"])}  ETag ${displayText(result.scenario["etag"])}`);
+    } else if (!ctx.global.dryRun && result.scenario["origin"] === "git") {
+      out(`Note: Git-managed (read-only); use 'evalctl fork ${id} <new-id>' to create an editable copy.`);
     }
   }
   return EXIT_OK;
@@ -245,11 +244,8 @@ async function requestValidation(client: ApiClient, yaml: string, id: string | u
   });
 }
 
-function printValidation(body: JsonObject): void {
-  printValidationIssues(body);
-  if (body["message"]) {
-    errOut(displayText(body["message"]));
-  }
+function printValidation(body: JsonObject, fallback?: string): void {
+  printValidationMessage(body, fallback);
 }
 
 async function validate(ctx: CommandContext): Promise<number> {
@@ -267,7 +263,7 @@ async function validate(ctx: CommandContext): Promise<number> {
   if (ctx.global.json) {
     emitJson(body);
   } else {
-    printValidation(body);
+    printValidation(body, passed ? undefined : "Scenario validation failed");
     if (body["ok"] === true) {
       const outcome = passed ? "Valid" : "Validation warnings require acknowledgement";
       out(`${outcome} (${displayText(body["twin"])}, lanes=${displayText(stringList(body["lanes"]).join(","))}, ` +
@@ -290,7 +286,7 @@ function mutationInvalid(ctx: CommandContext, body: JsonObject): number {
   if (ctx.global.json) {
     emitJson(body);
   } else {
-    printValidation(body);
+    printValidation(body, "Scenario validation failed");
   }
   return EXIT_VALIDATION;
 }
@@ -299,6 +295,7 @@ async function dryPush(
   ctx: CommandContext, client: ApiClient, yaml: string, id: string | null, updateId: string | undefined,
   previous: JsonObject | null, warnings: JsonObject,
 ): Promise<number> {
+  let currentBody: JsonObject | null = null;
   if (updateId !== undefined) {
     const current = await client.request("GET", scenarioPath(updateId), { allowStatuses: [404] });
     if (current.status === 404) {
@@ -310,14 +307,15 @@ async function dryPush(
     if (current.body["status"] === "archived") {
       throw new CliError(`Scenario '${updateId}' is archived. Restore it before updating.`, { exitCode: EXIT_CONFLICT });
     }
+    currentBody = current.body;
   }
   const { status, body } = await requestValidation(client, yaml, updateId, warnings);
-  const change = impact(previous, body);
+  const change = impact(currentBody ?? previous, body);
   const passed = validationPassed(status, body);
   if (ctx.global.json) {
     emitJson({ dry_run: true, action: updateId === undefined ? "create" : "update", id, validation: body, hash_impact: change.json });
   } else {
-    printValidation(body);
+    printValidation(body, passed ? undefined : "Scenario validation failed");
     printHashImpactBanner(change.changes, change.notice);
     if (passed) {
       out(`Dry run OK: would ${updateId === undefined ? "create" : `update ${updateId}`}.`);
@@ -340,30 +338,71 @@ function requirePushEtag(id: string, value: string | undefined): string {
 }
 
 async function push(ctx: CommandContext): Promise<number> {
+  const create = ctx.flag("create");
+  const explicitId = ctx.opt("id");
+  const explicitEtag = nonEmptyString(ctx.opt("if-match"));
+  if (create && explicitId !== undefined) {
+    throw new CliError("--id cannot be used with --create; set 'id:' in the YAML file.", { exitCode: EXIT_VALIDATION });
+  }
+  if (create && ctx.opt("if-match") !== undefined) {
+    throw new CliError("--if-match cannot be used with --create.", { exitCode: EXIT_VALIDATION });
+  }
   const file = resolve(ctx.io.cwd, ctx.positionals[0] ?? "");
   const yaml = readUtf8File(file, MAX_SCENARIO_BYTES);
   const client = ctx.client();
-  const requested = ctx.opt("id") ?? peekScenarioId(yaml);
-  const saved = lookupSidecar(file, requested, { serverUrl: client.serverUrl });
-  const id = requested ?? saved.id;
-  const updateId = ctx.flag("create") ? undefined : requireId(id);
+  const peeked = peekScenarioId(yaml);
+  let saved: { id: string | null; entry: JsonObject | null };
+  let id: string | null;
+  if (!create && explicitId === undefined) {
+    const tracked = lookupSidecar(file, undefined, { serverUrl: client.serverUrl });
+    if (tracked.entry !== null && tracked.id !== null) {
+      if (peeked !== null && peeked !== tracked.id) {
+        throw new CliError(
+          `File '${basename(file)}' is tracked as scenario '${tracked.id}', but its YAML declares id '${displayText(peeked)}'. ` +
+            `Keep 'id: ${tracked.id}', pass --id ${displayText(peeked)} to update that scenario, or pass --create to create a new one.`,
+          { exitCode: EXIT_VALIDATION },
+        );
+      }
+      saved = tracked;
+      id = tracked.id;
+    } else {
+      saved = lookupSidecar(file, peeked, { serverUrl: client.serverUrl });
+      id = peeked ?? saved.id;
+    }
+  } else {
+    const requested = explicitId ?? peeked;
+    saved = lookupSidecar(file, requested, { serverUrl: client.serverUrl });
+    id = requested ?? saved.id;
+  }
+  const updateId = create ? undefined : requireId(id);
   const warnings = acknowledgedWarnings(ctx);
   if (ctx.global.dryRun) {
     return dryPush(ctx, client, yaml, id, updateId, saved.entry, warnings);
   }
 
   const jsonBody = authoringBody({ yaml, ...summaryBody(ctx), ...warnings });
-  const explicitEtag = nonEmptyString(ctx.opt("if-match"));
   if (updateId !== undefined && explicitEtag === undefined && saved.entry?.["origin"] === "git") {
     throw gitReadOnly(updateId); // pulling again never yields an ETag for a Git scenario: only a fork can be edited
   }
-  const etag = updateId === undefined
-    ? undefined
-    : requirePushEtag(updateId, explicitEtag ?? nonEmptyString(saved.entry?.["etag"]));
+  const savedEtag = nonEmptyString(saved.entry?.["etag"]);
+  const etag = updateId === undefined ? undefined : requirePushEtag(updateId, explicitEtag ?? savedEtag);
   checkOutputPath(sidecarPath(dirname(file)), dirname(file));
-  const response = await client.request(updateId === undefined ? "POST" : "PUT", updateId === undefined ? SCENARIOS : scenarioPath(updateId), {
-    jsonBody, ...(etag === undefined ? {} : { headers: { "If-Match": etag } }), allowStatuses: allowValidation,
-  });
+  let response: ApiResponse;
+  try {
+    response = await client.request(updateId === undefined ? "POST" : "PUT", updateId === undefined ? SCENARIOS : scenarioPath(updateId), {
+      jsonBody, ...(etag === undefined ? {} : { headers: { "If-Match": etag } }), allowStatuses: allowValidation,
+    });
+  } catch (err) {
+    if (updateId !== undefined && err instanceof CliError && err.exitCode === EXIT_CONFLICT) {
+      throw new CliError(`${err.message} Local file '${file}' was left untouched.`, {
+        exitCode: err.exitCode,
+        payload: err.payload,
+        retryable: err.retryable,
+        retryAfter: err.retryAfter,
+      });
+    }
+    throw err;
+  }
   if (response.status === 422) {
     return mutationInvalid(ctx, response.body);
   }
@@ -371,7 +410,9 @@ async function push(ctx: CommandContext): Promise<number> {
   if (!isScenarioId(body["id"]) || (updateId !== undefined && body["id"] !== updateId)) {
     throw new CliError("The server returned an unexpected scenario ID after saving.");
   }
-  const change = impact(saved.entry, body);
+  // When --if-match overrides a stale sidecar ETag, the sidecar hashes no longer reflect the server baseline.
+  const baseline = explicitEtag !== undefined && explicitEtag !== savedEtag ? null : saved.entry;
+  const change = impact(baseline, body);
   const sidecar = updateSidecar(file, body, client.serverUrl);
   if (ctx.global.json) {
     emitJson({ scenario: body, sidecar, hash_impact: change.json });
@@ -391,20 +432,21 @@ async function fork(ctx: CommandContext): Promise<number> {
   const dry = ctx.global.dryRun;
   const target = ctx.flag("no-pull") ? undefined : pullDestination(ctx, newId);
   const client = ctx.client();
-  const { status, body } = await client.request("POST", `${scenarioPath(sourceId)}/fork`, {
+  const response = await client.request("POST", `${scenarioPath(sourceId)}/fork`, {
     jsonBody: authoringBody({
       new_id: newId, ...(yaml === undefined ? {} : { yaml }), ...summaryBody(ctx), ...acknowledgedWarnings(ctx),
       ...(dry ? { dry_run: true } : {}),
     }),
     allowStatuses: allowValidation,
   });
+  const { status, body } = response;
   if (dry) {
     const validation = isObject(body["validation"]) ? body["validation"] : body;
     const passed = validationPassed(status, validation);
     if (ctx.global.json) {
       emitJson(body);
     } else {
-      printValidation({ ...validation, message: body["message"] ?? validation["message"] });
+      printValidation({ ...validation, message: body["message"] ?? validation["message"] }, passed ? undefined : "Fork validation failed");
       if (passed) {
         out(`Dry run OK: would fork '${sourceId}' -> '${newId}'.`);
       }
@@ -414,7 +456,8 @@ async function fork(ctx: CommandContext): Promise<number> {
   if (status === 422) {
     return mutationInvalid(ctx, body);
   }
-  if (body["id"] !== newId) {
+  const created = withResponseEtag(response);
+  if (created["id"] !== newId) {
     throw new CliError("The server returned an unexpected scenario ID after forking.");
   }
   let pulled = null;
@@ -425,14 +468,15 @@ async function fork(ctx: CommandContext): Promise<number> {
       const message = `Forked '${sourceId}' to '${newId}' on the server. Pull failed: ${errorMessage(err)}`;
       throw new CliError(message, {
         exitCode: err instanceof CliError ? err.exitCode : undefined,
-        payload: { error: "fork_pull_failed", message, scenario: body },
+        payload: { error: "fork_pull_failed", message, scenario: created },
       });
     }
   }
   if (ctx.global.json) {
-    emitJson({ scenario: body, pulled });
+    emitJson({ scenario: created, pulled });
   } else {
-    out(`Forked ${sourceId} -> ${newId} (rev ${displayText(body["current_rev"])}, etag ${displayText(body["etag"])})`);
+    printValidationIssues(created);
+    out(`Forked ${sourceId} -> ${newId} (rev ${displayText(created["current_rev"])}, etag ${displayText(created["etag"])})`);
     if (pulled) {
       out(`Pulled to ${pulled.yaml_path}`);
     }
@@ -456,6 +500,21 @@ async function history(ctx: CommandContext): Promise<number> {
   return EXIT_OK;
 }
 
+function parseRevision(selector: string | undefined): string | undefined {
+  if (selector === undefined) {
+    return undefined;
+  }
+  if (selector === "current") {
+    return "current";
+  }
+  if (!/^[1-9]\d*$/.test(selector) || !Number.isSafeInteger(Number(selector))) {
+    throw new CliError(`A revision must be 'current' or a positive whole number (got ${JSON.stringify(selector)}).`, {
+      exitCode: EXIT_VALIDATION,
+    });
+  }
+  return selector;
+}
+
 /**
  * The server revision a local file is compared with: `--to` or `--from` (one of them), `current` or a positive whole number.
  * Anything else is refused here, since the server would answer a different question than the one that was asked.
@@ -466,16 +525,8 @@ function localRevision(from: string | undefined, to: string | undefined): string
       exitCode: EXIT_VALIDATION,
     });
   }
-  const selector = to ?? from;
-  if (selector === undefined || selector === "current") {
-    return undefined;
-  }
-  if (!/^[1-9]\d*$/.test(selector) || !Number.isSafeInteger(Number(selector))) {
-    throw new CliError(`A revision must be 'current' or a positive whole number (got ${JSON.stringify(selector)}).`, {
-      exitCode: EXIT_VALIDATION,
-    });
-  }
-  return selector;
+  const parsed = parseRevision(to ?? from);
+  return parsed === "current" ? undefined : parsed;
 }
 
 async function diff(ctx: CommandContext): Promise<number> {
@@ -485,6 +536,8 @@ async function diff(ctx: CommandContext): Promise<number> {
   const from = ctx.opt("from");
   const to = ctx.opt("to");
   const rev = local === undefined ? undefined : localRevision(from, to);
+  const remoteFrom = local === undefined ? parseRevision(from) : undefined;
+  const remoteTo = local === undefined ? parseRevision(to) : undefined;
   const client = ctx.client();
   if (local !== undefined) {
     const localYaml = readUtf8File(resolve(ctx.io.cwd, local), MAX_SCENARIO_BYTES);
@@ -499,7 +552,7 @@ async function diff(ctx: CommandContext): Promise<number> {
     return EXIT_OK;
   }
 
-  const { body } = await client.request("GET", `${path}/diff`, { query: { from, to } });
+  const { body } = await client.request("GET", `${path}/diff`, { query: { from: remoteFrom, to: remoteTo } });
   if (ctx.global.json) {
     emitJson(body);
   } else if (body["changed"] === true && typeof body["diff"] === "string" && body["diff"] !== "") {
@@ -528,8 +581,31 @@ async function changeState(ctx: CommandContext, action: keyof typeof actionVerbs
     prompt = `${action === "archive" ? "Archive" : "Restore"} scenario '${id}'? [y/N]: `;
   }
   const client = ctx.client();
-  const { etag } = await resolveEtagForAction(client, id, ctx.opt("if-match"), ctx.io.cwd);
+  const { etag, detail: resolvedDetail } = await resolveEtagForAction(client, id, ctx.opt("if-match"), ctx.io.cwd);
+  if (resolvedDetail?.["origin"] === "git") {
+    throw gitReadOnly(id);
+  }
   if (ctx.global.dryRun) {
+    if (resolvedDetail !== null) {
+      if (action === "archive" && resolvedDetail["status"] === "archived") {
+        throw new CliError(`Scenario '${id}' is already archived.`, {
+          exitCode: EXIT_CONFLICT,
+          payload: { error: "already_archived", message: `Scenario '${id}' is already archived.` },
+        });
+      }
+      if (action === "restore" && resolvedDetail["status"] === "active") {
+        throw new CliError(`Scenario '${id}' is already active.`, {
+          exitCode: EXIT_CONFLICT,
+          payload: { error: "already_active", message: `Scenario '${id}' is already active.` },
+        });
+      }
+      if (action === "rollback" && resolvedDetail["status"] === "archived") {
+        throw new CliError(`Scenario '${id}' is archived. Restore it before rolling back.`, {
+          exitCode: EXIT_CONFLICT,
+          payload: { error: "scenario_archived", message: `Scenario '${id}' is archived.` },
+        });
+      }
+    }
     if (ctx.global.json) {
       emitJson({ dry_run: true, action, id, if_match: etag, ...jsonBody });
     } else {
@@ -537,6 +613,7 @@ async function changeState(ctx: CommandContext, action: keyof typeof actionVerbs
     }
     return EXIT_OK;
   }
+  client.assertAuthenticated();
   await confirmAction(ctx, prompt, `Aborted ${action} for ${id}.`);
   const result = await client.request("POST", `${scenarioPath(id)}/${action}`, {
     jsonBody: authoringBody(jsonBody), ...(etag === null ? {} : { headers: { "If-Match": etag } }),

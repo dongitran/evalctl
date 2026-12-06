@@ -64,6 +64,7 @@ describe("checkOutputPath", () => {
 
   it.each([
     ["a device name", "con.txt"],
+    ["a space-padded device name", "con .yaml"],
     ["a device name with a number", "lpt1"],
     ["a colon", "a:b.yaml"],
     ["a question mark", "a?.yaml"],

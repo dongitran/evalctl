@@ -111,13 +111,15 @@ export function resolveDisplayUrl(serverUrl: string, rawUrl: unknown): string {
   return text;
 }
 
-export function printValidationIssues(payload: Readonly<JsonObject>): void {
+export function printValidationIssues(payload: Readonly<JsonObject>): boolean {
   const asList = (value: unknown): JsonObject[] => (Array.isArray(value) ? (value as unknown[]).filter(isObject) : []);
   const errors = asList(payload["errors"]);
   const warnings = asList(payload["warnings"]);
   const unacked = asList(payload["unacked_warnings"]);
   const unackedCodes = new Set(unacked.map((warning) => warning["code"]));
+  let printed = false;
   const line = (tag: string, item: JsonObject): void => {
+    printed = true;
     const field = item["field"] ? ` (${displayText(item["field"])})` : "";
     errOut(`[${tag}] ${displayText(item["code"])}${field}: ${displayText(item["message"])}`);
     if (item["hint"]) {
@@ -134,6 +136,25 @@ export function printValidationIssues(payload: Readonly<JsonObject>): void {
     if (!warnings.some((warning) => warning["code"] === item["code"])) {
       line("WARN-UNACKED", item);
     }
+  }
+  return printed;
+}
+
+/** Prints validation issues plus any non-redundant server message, or a fallback line so failures are never silent. */
+export function printValidationMessage(payload: Readonly<JsonObject>, fallback?: string): void {
+  const printed = printValidationIssues(payload);
+  const rawMessage = payload["message"];
+  const message = typeof rawMessage === "string" && rawMessage.trim() !== "" ? rawMessage : undefined;
+  if (message !== undefined) {
+    const errors = Array.isArray(payload["errors"]) ? (payload["errors"] as unknown[]).filter(isObject) : [];
+    const alreadyShown = errors.some((item) => item["message"] === message);
+    if (!alreadyShown) {
+      errOut(displayText(message));
+    }
+  } else if (!printed && fallback !== undefined) {
+    const rawCode = payload["error"];
+    const code = typeof rawCode === "string" && rawCode.trim() !== "" ? rawCode : undefined;
+    errOut(code !== undefined ? `${fallback} (${displayText(code)}).` : `${fallback}.`);
   }
 }
 

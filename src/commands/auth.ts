@@ -14,7 +14,7 @@ import {
 } from "../config.js";
 import type { CommandContext, CommandSpec } from "../context.js";
 import { confirmAction, yes } from "./common.js";
-import { CliError, EXIT_AUTH, EXIT_OK, EXIT_RUNTIME, EXIT_VALIDATION } from "../errors.js";
+import { CliError, EXIT_OK, EXIT_RUNTIME, EXIT_VALIDATION } from "../errors.js";
 import { displayText, emitJson, errOut, formatTable, formatTimestamp, out } from "../output.js";
 import { promptLine, promptPassword, readStdin, type PromptIO } from "../prompt.js";
 import { asArray, isObject, nonEmptyString, utcNowIso, type JsonObject } from "../util.js";
@@ -348,12 +348,7 @@ async function tokensRevokeAll(ctx: CommandContext): Promise<number> {
     return EXIT_OK;
   }
   const client = ctx.client();
-  if (client.token === null) {
-    throw new CliError("No API token configured. Run 'login' or set EVALCTL_TOKEN.", {
-      exitCode: EXIT_AUTH,
-      payload: { ok: false, error: "not_logged_in", message: "No API token configured." },
-    });
-  }
+  client.assertAuthenticated();
   await confirmAction(ctx, "Revoke ALL API tokens for this account? [y/N]: ", "Aborted token revocation.");
   const { body } = await client.request("POST", "/api/tokens/revoke-all", { jsonBody: {} });
   const cfg = ctx.config();

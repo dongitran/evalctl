@@ -37,7 +37,7 @@ export function tryLstat(path: string): Stats | undefined {
   }
 }
 
-export const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+export const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:[ \t]*(?:\.|$))/i;
 
 /** An explicit absolute destination is allowed. A relative destination stays inside its base directory. */
 export function resolveOutputPath(base: string, name: string): string {

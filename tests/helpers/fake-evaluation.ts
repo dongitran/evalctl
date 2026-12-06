@@ -354,8 +354,8 @@ function handleScenario(
   }
   if (action !== "archive") {
     const result = validate(state, yaml, data);
-    // An update needs every warning acknowledged; a rollback or restore only fails on a hard error and reports warnings in its 200.
-    if (result[action === "update" ? "can_save" : "ok"] !== true) {
+    // Updates, rollbacks and restores all require every warning to be acknowledged before saving.
+    if (result["can_save"] !== true) {
       sendValidationError(send, result);
       return;
     }

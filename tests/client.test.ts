@@ -388,7 +388,7 @@ describe("response handling", () => {
       const err = await failure(new ApiClient(url, "tok_example123").request("GET", "/x"));
       expect(err.exitCode).toBe(EXIT_RUNTIME);
       expect(err.message).toContain("Expected a JSON object");
-      expect(err.message).toContain("an application/json body");
+      expect(err.message).toContain("an empty application/json body");
     }
 
     const { url: badUtf8Url } = await serve((_req, res) => {

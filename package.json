@@ -1,6 +1,6 @@
 {
   "name": "evalctl",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Zero-dependency CLI for direct evaluation scenario authoring and run orchestration",
   "type": "module",
   "bin": {

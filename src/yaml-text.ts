@@ -7,11 +7,15 @@ const YAML_WORDS: ReadonlySet<string> = new Set(["y", "n", "yes", "no", "on", "o
 const YAML_LEAD = "-?:,[]{}#&*!|>'\"%@`";
 const YAML_SPECIAL = [":", "#", "{", "}", "[", "]", "&", "*", "!", "|", ">", "'", '"', "%", "@", "\n", "\r", "\t", "\\"];
 
-// C0 and C1 controls, DEL, the line and paragraph separators and the byte order mark: not safe in a plain scalar,
-// and `JSON.stringify` leaves all but the C0 ones as they are, so they are escaped by hand below.
+// C0 and C1 controls, DEL, the line and paragraph separators, the byte order mark and Unicode non-characters:
+// not safe in a plain scalar, and `JSON.stringify` leaves all but the C0 ones as they are, so they are escaped by hand below.
 // eslint-disable-next-line no-control-regex -- matching control characters is the whole point
-const UNSAFE_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\ufeff]/;
-const NEEDS_ESCAPE = /[\u007f-\u009f\u2028\u2029\ufeff]/g;
+const UNSAFE_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\ufeff\ufffe\uffff]/;
+const NEEDS_ESCAPE = /[\u007f-\u009f\u2028\u2029\ufeff\ufffe\uffff]/g;
+
+function escapeDoubleQuoted(value: string): string {
+  return JSON.stringify(value).replace(NEEDS_ESCAPE, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
 
 /** A scalar safe to write after `key: `: plain when that is unambiguous, otherwise double-quoted with escapes. */
 export function yamlScalar(value: string): string {
@@ -23,22 +27,22 @@ export function yamlScalar(value: string): string {
     YAML_SPECIAL.some((ch) => value.includes(ch)) ||
     UNSAFE_CHARS.test(value) ||
     YAML_WORDS.has(value.toLowerCase()) ||
-    /^(?:[+-]?(?:\d|\.\d|\.inf)|\.nan)/i.test(value);
+    /^[+-]?(?:\d|\.\d|\.(?:inf|nan))/i.test(value);
   if (!needsQuotes) {
     return value;
   }
-  return JSON.stringify(value).replace(NEEDS_ESCAPE, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  return escapeDoubleQuoted(value);
 }
 
 function replaceGreeting(line: string, defaultTwin: string, targetTwin: string): string {
   const opening = line.slice("opening:".length).trimStart();
   const oldGreeting = `Hi ${defaultTwin},`;
   const greeting = `Hi ${targetTwin},`;
-  const quoted = (text: string): string => JSON.stringify(text).slice(1, -1);
+  const quoted = (text: string): string => escapeDoubleQuoted(text).slice(1, -1);
   if (opening.startsWith(`"${quoted(oldGreeting)}`)) {
     return `opening: "${quoted(greeting)}${opening.slice(1 + quoted(oldGreeting).length)}`;
   }
-  const singleQuoted = /^'((?:[^']|'')*)'(\s+#.*)?$/.exec(opening);
+  const singleQuoted = /^'((?:[^']|'')*)'([ \t]*(?:#.*)?)?$/.exec(opening);
   const content = singleQuoted?.[1]?.replaceAll("''", "'");
   if (content?.startsWith(oldGreeting)) {
     return `opening: ${yamlScalar(greeting + content.slice(oldGreeting.length))}${singleQuoted?.[2] ?? ""}`;
@@ -51,13 +55,13 @@ function replaceGreeting(line: string, defaultTwin: string, targetTwin: string):
   return line;
 }
 
-// A top-level `id:` line, bare or quoted, optionally followed by a comment. Only spaces and tabs may separate
-// the key from its value, so an `id:` with a nested mapping below it is not mistaken for the next line's key.
-const ID_LINE = /^id:[ \t]*(?:"([^"]+)"|'([^']+)'|([^\s#"'][^\s#]*))[ \t]*(?:#.*)?$/m;
+// A top-level `id:` line, bare or quoted, optionally followed by a whitespace-prefixed comment. At least one space or tab
+// must separate the key from its value, matching YAML mapping syntax so `id:alpha` and `id: alpha#foo` are not misread.
+const ID_LINE = /^id:[ \t]+(?:"([^"]+)"|'([^']+)'|([^\s#"']\S*))(?:[ \t]+#.*)?[ \t]*$/m;
 
 /** The scenario id written in a YAML document's first top-level `id:` line, or null. */
 export function peekScenarioId(text: string): string | null {
-  const match = ID_LINE.exec(text);
+  const match = ID_LINE.exec(text.replace(/^\uFEFF/, ""));
   if (match === null) {
     return null;
   }
@@ -83,6 +87,8 @@ export function renderTemplateYaml(template: string, scenarioId: string, options
   const result: string[] = [];
   const twinLine = overrideTwin === null ? null : `twin: ${yamlScalar(overrideTwin)}`;
   let twinWritten = false;
+  let idLineIndex = -1;
+  let skippingTitleBlock = false;
 
   const lines = template.split(/\r\n|\n|\r/);
   // The final line break leaves one empty entry behind; the result gets its own single trailing newline below.
@@ -90,10 +96,25 @@ export function renderTemplateYaml(template: string, scenarioId: string, options
     lines.pop();
   }
   for (const line of lines) {
+    if (skippingTitleBlock) {
+      if (line.trim() === "" || /^[ \t]/.test(line)) {
+        continue;
+      }
+      skippingTitleBlock = false;
+    }
     if (line.startsWith("id:")) {
+      idLineIndex = result.length;
       result.push(`id: ${yamlScalar(scenarioId)}`);
     } else if (line.startsWith("title:")) {
-      result.push(typeof options.title === "string" ? `title: ${yamlScalar(options.title)}` : line);
+      if (typeof options.title === "string") {
+        const rest = line.slice("title:".length).trimStart();
+        if (/^[|>][+-]?\d*(?:[ \t]+#.*)?$/.test(rest)) {
+          skippingTitleBlock = true;
+        }
+        result.push(`title: ${yamlScalar(options.title)}`);
+      } else {
+        result.push(line);
+      }
       if (twinLine !== null && !twinWritten) {
         result.push(twinLine);
         twinWritten = true;
@@ -110,7 +131,7 @@ export function renderTemplateYaml(template: string, scenarioId: string, options
     }
   }
   if (twinLine !== null && !twinWritten) {
-    result.splice(1, 0, twinLine);
+    result.splice(idLineIndex === -1 ? 0 : idLineIndex + 1, 0, twinLine);
   }
   return `${result.join("\n")}\n`;
 }
