@@ -294,7 +294,12 @@ describe("run", () => {
       clientOptions: { fetchFn: slowFetch },
     });
     expect(waitJsonTimeout.code).toBe(5);
-    expect(JSON.parse(waitJsonTimeout.stdout)).toMatchObject({ ok: false, timed_out: true, result: null });
+    expect(JSON.parse(waitJsonTimeout.stdout)).toMatchObject({
+      ok: false,
+      timed_out: true,
+      request_id: expect.stringMatching(/^[0-9a-f]{32}$/),
+      result: null,
+    });
 
     // SIGINT under --json.
     const sigintFetch: typeof fetch = (input, init) => {
@@ -307,7 +312,145 @@ describe("run", () => {
       clientOptions: { fetchFn: sigintFetch },
     });
     expect(waitJsonSigint.code).toBe(1);
-    expect(JSON.parse(waitJsonSigint.stdout)).toMatchObject({ ok: false, interrupted: true });
+    expect(JSON.parse(waitJsonSigint.stdout)).toMatchObject({
+      ok: false,
+      error: "interrupted",
+      interrupted: true,
+      request_id: expect.stringMatching(/^[0-9a-f]{32}$/),
+      exit_code: 1,
+    });
+  });
+
+  it("retries up to 3 transient poll failures, honors Retry-After, avoids 429 amplification, and preserves request_id on poll failure", async () => {
+    const waits: number[] = [];
+    const sleepFn = (ms: number): Promise<void> => {
+      waits.push(ms);
+      return Promise.resolve();
+    };
+
+    // 1. Recover after 3 consecutive transient errors (502, 503 with Retry-After, ECONNRESET), then settle passed.
+    let pollCount = 0;
+    const recoverFetch: typeof fetch = (input, init) => {
+      if (init?.method === "GET" && new URL(String(input)).pathname.startsWith(`${REQUESTS}/`)) {
+        pollCount += 1;
+        if (pollCount === 1) {
+          return Promise.resolve(new Response("Bad Gateway", { status: 502, headers: { "content-type": "text/plain" } }));
+        }
+        if (pollCount === 2) {
+          return Promise.resolve(new Response(JSON.stringify({ error: "unavailable", message: "Busy" }), {
+            status: 503, headers: { "content-type": "application/json", "retry-after": "6" },
+          }));
+        }
+        if (pollCount === 3) {
+          return Promise.reject(new TypeError("fetch failed", { cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }) }));
+        }
+      }
+      return fetch(input, init);
+    };
+    fake.state.settleAfterPolls = 1;
+    fake.state.outcome = "passed";
+    const recovered = await run(["run", "text:alpha", "--yes", "--wait", "--poll-interval", "1", "--timeout", "120", "--json"], sandbox, {
+      clientOptions: { fetchFn: recoverFetch },
+      sleepFn,
+    });
+    expect(recovered.code).toBe(0);
+    expect(pollCount).toBe(5);
+    expect(waits).toEqual([1000, 6000, 4000, 1000]);
+
+    // 2. Exhaustion after 4 consecutive 429s must send exactly 4 poll requests (zero 3x amplification) and preserve request_id in JSON.
+    let ratePolls = 0;
+    const rate429Fetch: typeof fetch = (input, init) => {
+      if (init?.method === "GET" && new URL(String(input)).pathname.startsWith(`${REQUESTS}/`)) {
+        ratePolls += 1;
+        return Promise.resolve(new Response(JSON.stringify({ error: "rate_limited", message: "Slow down" }), {
+          status: 429, headers: { "content-type": "application/json", "retry-after": "1" },
+        }));
+      }
+      return fetch(input, init);
+    };
+    const exhausted = await run(["run", "text:alpha", "--yes", "--wait", "--poll-interval", "1", "--timeout", "120", "--json"], sandbox, {
+      clientOptions: { fetchFn: rate429Fetch },
+      sleepFn: () => Promise.resolve(),
+    });
+    expect(exhausted.code).toBe(1);
+    expect(ratePolls).toBe(4);
+    expect(JSON.parse(exhausted.stdout)).toMatchObject({
+      ok: false,
+      error: "rate_limited",
+      request_id: expect.stringMatching(/^[0-9a-f]{32}$/),
+      request: { id: expect.stringMatching(/^[0-9a-f]{32}$/) },
+      result: null,
+      exit_code: 1,
+    });
+
+    // 3. Non-retryable 401 fails on poll #1 and preserves request_id in JSON and status hint in text.
+    let authPolls = 0;
+    const authFetch: typeof fetch = (input, init) => {
+      if (init?.method === "GET" && new URL(String(input)).pathname.startsWith(`${REQUESTS}/`)) {
+        authPolls += 1;
+        return Promise.resolve(new Response(JSON.stringify({ error: "sign_in_required", message: "Expired." }), {
+          status: 401, headers: { "content-type": "application/json" },
+        }));
+      }
+      return fetch(input, init);
+    };
+    const authLost = await run(["run", "text:alpha", "--yes", "--wait", "--json"], sandbox, {
+      clientOptions: { fetchFn: authFetch },
+      sleepFn: () => Promise.resolve(),
+    });
+    expect(authLost.code).toBe(3);
+    expect(authPolls).toBe(1);
+    expect(JSON.parse(authLost.stdout)).toMatchObject({
+      ok: false,
+      error: "sign_in_required",
+      request_id: expect.stringMatching(/^[0-9a-f]{32}$/),
+      exit_code: 3,
+    });
+  });
+
+  it("rejects non-positive poll-interval/timeout, empty --id, bad --limit/--offset, and insufficient server default group", async () => {
+    for (const bad of ["0", "-5", "NaN", "Infinity", "0x10", ""]) {
+      expect((await run(["run", "alpha", "--wait", `--poll-interval=${bad}`], sandbox)).code, `poll=${bad}`).toBe(2);
+      expect((await run(["run", "alpha", "--wait", `--timeout=${bad}`], sandbox)).code, `timeout=${bad}`).toBe(2);
+    }
+    expect((await run(["run", "--id", ""], sandbox)).code).toBe(2);
+    expect((await run(["run", "--group", "alpha,gamma", "--id", " , "], sandbox)).code).toBe(2);
+    expect((await run(["runs", "--limit=0"], sandbox)).code).toBe(2);
+    expect((await run(["runs", "--limit=-1"], sandbox)).code).toBe(2);
+    expect((await run(["runs", "--offset=-1"], sandbox)).code).toBe(2);
+
+    fake.state.scripted.set("GET /api/catalogue", {
+      status: 200,
+      body: {
+        revision: fake.state.catalogue.revision,
+        variants: [],
+        group: { ids: ["alpha"], defaults: ["alpha"], min_callers: 2, max_callers: 3 },
+      },
+    });
+    const smallDefault = await run(["run", "--group", "default", "--dry-run"], sandbox);
+    expect(smallDefault.code).toBe(2);
+    expect(smallDefault.stderr).toContain("fewer than the minimum 2");
+    fake.state.scripted.clear();
+  });
+
+  it("renders error case counts in run status and overlap notice in request status", async () => {
+    const reqId = "abcdef0123456789abcdef0123456789";
+    fake.state.scripted.set(`GET ${REQUESTS}/${reqId}`, {
+      status: 200,
+      body: {
+        id: reqId,
+        revision: "abcdef01",
+        overlap: true,
+        items: [{ key: "text:alpha", state: "done", verdict: "passed", ci: "success", reason: null, report: { run: "gl-1" } }],
+      },
+    });
+    expect((await run(["status", reqId], sandbox)).stdout).toContain("overlap with a newer retry attempt");
+
+    fake.state.scripted.set("GET /api/runs/err-run", {
+      status: 200,
+      body: { id: "err-run", lane: "text", status: "failed", title: "Err", summary: { passed: 1, failed: 0, incomplete: 0, error: 2, total: 3 } },
+    });
+    expect((await run(["status", "err-run"], sandbox)).stdout).toContain("error=2");
   });
 });
 

@@ -56,6 +56,7 @@ export interface RunOptions {
   platform?: NodeJS.Platform;
   nodeVersion?: string;
   clientOptions?: ApiClientOptions;
+  sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
   cwd?: string;
 }
 
@@ -103,6 +104,7 @@ export async function run(argv: string[], sandbox: Sandbox, options: RunOptions 
     hostname: () => "testhost",
     nodeVersion: options.nodeVersion ?? process.versions.node,
     ...(options.clientOptions === undefined ? {} : { clientOptions: options.clientOptions }),
+    ...(options.sleepFn === undefined ? {} : { sleepFn: options.sleepFn }),
   });
   await driver;
   return { code, stdout: stdout.text(), stderr: stderr.text() };

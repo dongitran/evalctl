@@ -316,7 +316,9 @@ async function dryPush(
     emitJson({ dry_run: true, action: updateId === undefined ? "create" : "update", id, validation: body, hash_impact: change.json });
   } else {
     printValidation(body, passed ? undefined : "Scenario validation failed");
-    printHashImpactBanner(change.changes, change.notice);
+    if (body["ok"] === true) {
+      printHashImpactBanner(change.changes, change.notice);
+    }
     if (passed) {
       out(`Dry run OK: would ${updateId === undefined ? "create" : `update ${updateId}`}.`);
     }
