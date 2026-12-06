@@ -63,7 +63,7 @@ describe("version and help", () => {
     expect(buildRegistry().map((command) => command.name)).toEqual([
       "login", "logout", "tokens", "whoami", "doctor", "twins",
       "list", "show", "new", "pull", "validate", "push", "fork", "history", "diff", "rollback", "archive", "restore",
-      "screen", "run", "runs", "status", "export",
+      "screen", "run", "runs", "status", "export", "self-update",
     ]);
     expect(Object.keys(GLOBAL_OPTIONS).sort()).toEqual(["config", "dry-run", "help", "json", "server", "version"]);
   });
@@ -258,11 +258,11 @@ describe("global options", () => {
 });
 
 describe("command registration", () => {
-  it("provides help and a handler for all 28 executable commands", async () => {
+  it("provides help and a handler for all 29 executable commands", async () => {
     const commands = buildRegistry().flatMap((command) =>
       command.subcommands === undefined ? [{ path: [command.name], command }] :
         command.subcommands.map((child) => ({ path: [command.name, child.name], command: child })));
-    expect(commands).toHaveLength(28);
+    expect(commands).toHaveLength(29);
     for (const { path, command } of commands) {
       expect(command.handler).toBeTypeOf("function");
       const help = await run(["--server", fake.url, ...path, "--config", sandbox.configPath, "-h"], sandbox);
