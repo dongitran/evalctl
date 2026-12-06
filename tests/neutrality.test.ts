@@ -15,6 +15,7 @@ import {
   loadDenylist,
   main,
   maskPath,
+  maskSkillTargetTokens,
   parseDenylist,
   readTarball,
   scanDenylist,
@@ -22,6 +23,8 @@ import {
   scanLockfile,
   scanPath,
   scanText,
+  SKILL_TARGET_FILES,
+  SKILL_TARGET_TOKENS,
   tarballFiles,
 } from "../scripts/check-neutrality.mjs";
 
@@ -299,6 +302,131 @@ describe("more structural rules", () => {
     expect(decodeText(Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("hi there", "utf16le")]))).toBe("hi there");
     expect(decodeText(Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from("hi there", "utf16le").swap16()]))).toBe("hi there");
     expect(decodeText(Buffer.from([1, 0, 2]))).toBeNull();
+  });
+});
+
+describe("maskSkillTargetTokens", () => {
+  const envTokens = [
+    ai("OPEN", "CODE", "_CONFIG_DIR"),
+    ai("CLA", "UDE", "_CONFIG_DIR"),
+    ai("CUR", "SOR", "_CONFIG_DIR"),
+    ai("GEM", "INI", "_CLI_HOME"),
+    ai("CO", "PILOT", "_HOME"),
+    ai("CO", "DEX", "_HOME"),
+    ai("GR", "OK", "_HOME"),
+  ];
+  const dirTokens = [
+    ai("anti", "gravity"),
+    ai("wind", "surf"),
+    ai("open", "code"),
+    ai("co", "pilot"),
+    ai("co", "deium"),
+    ai("cla", "ude"),
+    ai("cur", "sor"),
+    ai("gem", "ini"),
+    ai("co", "dex"),
+    ai("gr", "ok"),
+  ];
+  const excludedTokens = [
+    ai("anthro", "pic"),
+    ai("open", "ai"),
+    ai("chat", "gpt"),
+    ai("deep", "seek"),
+    ai("a", "gy"),
+    ai("or", "ca"),
+  ];
+
+  it("exports only the four exact registry paths and safe, length-sorted tokens", () => {
+    expect([...SKILL_TARGET_FILES]).toEqual([
+      "src/skills/targets.ts",
+      "dist/skills/targets.js",
+      "dist/skills/targets.d.ts",
+      "tests/skills/targets.test.ts",
+    ]);
+    for (const token of [...envTokens, ...dirTokens]) {
+      expect(SKILL_TARGET_TOKENS).toContain(token);
+    }
+    expect(SKILL_TARGET_TOKENS).toHaveLength(envTokens.length + dirTokens.length);
+    for (let i = 1; i < SKILL_TARGET_TOKENS.length; i += 1) {
+      expect(SKILL_TARGET_TOKENS[i - 1]!.length).toBeGreaterThanOrEqual(SKILL_TARGET_TOKENS[i]!.length);
+    }
+    for (const token of SKILL_TARGET_TOKENS) {
+      expect(token).toMatch(/^[A-Za-z_]+$/);
+    }
+    const lowerTokens = new Set(SKILL_TARGET_TOKENS.map((token: string) => token.toLowerCase()));
+    for (const forbidden of excludedTokens) {
+      expect(lowerTokens.has(forbidden.toLowerCase())).toBe(false);
+    }
+  });
+
+  it("masks exact allowlisted env vars, dotdirs, kebab-case IDs and mixed-case tokens only on allowlisted paths", () => {
+    const sample = [
+      `env.${ai("OPEN", "CODE", "_CONFIG_DIR")} ?? env.${ai("CLA", "UDE", "_CONFIG_DIR")}`,
+      `const dirs = [".${ai("cla", "ude")}", ".${ai("gem", "ini")}/${ai("anti", "gravity")}/skills", ".${ai("co", "deium")}/${ai("wind", "surf")}"];`,
+      `const ids = ["${ai("cla", "ude")}-code", "github-${ai("co", "pilot")}", "${ai("gem", "ini")}-cli", "${ai("open", "code")}", "${ai("cur", "sor")}", "${ai("co", "dex")}", "${ai("gr", "ok")}"];`,
+      `const labels = ["${ai("Cla", "ude")}", "${ai("CO", "DEX").toUpperCase()}", "${ai("Open", "Code")}"];`,
+    ].join("\n");
+
+    for (const allowedPath of [
+      "src/skills/targets.ts",
+      "dist/skills/targets.js",
+      "dist/skills/targets.d.ts",
+      "tests/skills/targets.test.ts",
+      "src\\skills\\targets.ts",
+    ]) {
+      const masked = maskSkillTargetTokens(allowedPath, sample);
+      expect(masked.split("\n")).toHaveLength(sample.split("\n").length);
+      expect(masked).toContain("env.skilltarget ?? env.skilltarget");
+      expect(masked).toContain('".skilltarget"');
+      expect(masked).toContain('".skilltarget/skilltarget/skills"');
+      expect(masked).toContain('"skilltarget-code"');
+      expect(masked).toContain('"github-skilltarget"');
+      expect(masked).toContain('"skilltarget-cli"');
+      expect(scanText(sample, allowedPath, { aiText: masked })).toEqual([]);
+    }
+  });
+
+  it("leaves non-allowlisted and suffix-spoofed paths completely unchanged", () => {
+    const sample = `const d = ".${ai("cla", "ude")}"; const e = "${ai("CO", "DEX", "_HOME")}";`;
+    for (const otherPath of [
+      "src/cli.ts",
+      "README.md",
+      "tests/other.test.ts",
+      "dist/cli.js",
+      "extra/src/skills/targets.ts",
+      "./src/skills/targets.ts",
+      "src/skills/targets.ts.bak",
+      "src/skills/targets.tsx",
+    ]) {
+      expect(maskSkillTargetTokens(otherPath, sample)).toBe(sample);
+    }
+  });
+
+  it("does not mask excluded AI names, invisible-char obfuscations, or partial word identifiers", () => {
+    const path = "src/skills/targets.ts";
+    for (const forbidden of excludedTokens) {
+      expect(maskSkillTargetTokens(path, `const x = "${forbidden}";`)).toBe(`const x = "${forbidden}";`);
+    }
+    const obfuscated = `${ai("cl", "a")}\u200b${ai("u", "de")}`;
+    expect(maskSkillTargetTokens(path, `const y = "${obfuscated}";`)).toBe(`const y = "${obfuscated}";`);
+    const accented = ai("cla", "ude").replace("a", "\u00e1");
+    expect(maskSkillTargetTokens(path, `const z = "${accented}";`)).toBe(`const z = "${accented}";`);
+    for (const adjacent of [
+      `${ai("cla", "ude")}\u0301`,
+      `x\u200b${ai("cla", "ude")}`,
+      `${ai("cla", "ude")}\u200bx`,
+      `x\u{E0020}${ai("cla", "ude")}`,
+      `${ai("cla", "ude")}\u{E0020}x`,
+      `${ai("cla", "ude")}\uFF43orp`,
+      `${ai("cla", "ude")}\uFF3Finternal`,
+      `${ai("cla", "ude")}\u00E1`,
+      `x\uFF9E${ai("cla", "ude")}`,
+      `${ai("cla", "ude")}\uFF9E`,
+    ]) {
+      expect(maskSkillTargetTokens(path, `const adj = "${adjacent}";`), adjacent).toBe(`const adj = "${adjacent}";`);
+    }
+    const compound = `const ${ai("cla", "ude")}_api_key = 1;`;
+    expect(maskSkillTargetTokens(path, compound)).toBe(compound);
   });
 });
 
@@ -929,6 +1057,357 @@ describe("main", () => {
         expect(check([])).toBe(0);
         expect(stderrText()).toContain("readable by other users; run chmod 600 on it");
       }
+    });
+  });
+
+  describe("skill target allowlist", () => {
+    const validTargetRegistrySource = (): string =>
+      [
+        "export const TARGETS = [",
+        `  { id: "${ai("cla", "ude")}-code", env: "${ai("CLA", "UDE", "_CONFIG_DIR")}", dir: ".${ai("cla", "ude")}" },`,
+        `  { id: "${ai("co", "dex")}", env: "${ai("CO", "DEX", "_HOME")}", dir: ".${ai("co", "dex")}" },`,
+        `  { id: "${ai("cur", "sor")}", env: "${ai("CUR", "SOR", "_CONFIG_DIR")}", dir: ".${ai("cur", "sor")}" },`,
+        `  { id: "${ai("gem", "ini")}-cli", env: "${ai("GEM", "INI", "_CLI_HOME")}", dir: ".${ai("gem", "ini")}" },`,
+        `  { id: "github-${ai("co", "pilot")}", env: "${ai("CO", "PILOT", "_HOME")}", dir: ".${ai("co", "pilot")}" },`,
+        `  { id: "${ai("open", "code")}", env: "${ai("OPEN", "CODE", "_CONFIG_DIR")}", dir: ".${ai("open", "code")}" },`,
+        `  { id: "${ai("wind", "surf")}", dir: ".${ai("co", "deium")}/${ai("wind", "surf")}" },`,
+        `  { id: "${ai("anti", "gravity")}", dir: ".${ai("gem", "ini")}/${ai("anti", "gravity")}" },`,
+        `  { id: "${ai("gr", "ok")}", env: "${ai("GR", "OK", "_HOME")}", dir: ".${ai("gr", "ok")}" },`,
+        "];",
+      ].join("\n");
+
+    it("passes allowlisted registry and test files under structural rules, denylist overlap, and history", { timeout: 30_000 }, () => {
+      initRepo();
+      writePackage();
+      write("src/skills/targets.ts", `${validTargetRegistrySource()}\n`);
+      write("tests/skills/targets.test.ts", `const sample = "${ai("cla", "ude")}-code ${ai("CO", "DEX", "_HOME")}";\n`);
+      commit("feat(skills): add target registry fixture");
+
+      expect(check(["--structural-only"])).toBe(0);
+      expect(errLines).toEqual([]);
+
+      const overlappingDenylist = {
+        NEUTRALITY_DENYLIST: [
+          ai("cla", "ude"),
+          ai("co", "dex"),
+          ai("gem", "ini"),
+          ai("co", "pilot"),
+          ai("anti", "gravity"),
+          ai("wind", "surf"),
+          ai("cur", "sor"),
+          ai("open", "code"),
+          ai("co", "deium"),
+          ai("gr", "ok"),
+          "zzquartz",
+        ].join("\n"),
+      };
+      expect(check([], overlappingDenylist)).toBe(0);
+      expect(check(["--history"], overlappingDenylist)).toBe(0);
+      expect(errLines).toEqual([]);
+    });
+
+    it("still fails allowlisted files on trailers, generated-by lines, excluded AI names, obfuscation, denylist words, URLs, IPv4, and tilde home paths", { timeout: 30_000 }, () => {
+      initRepo();
+      writePackage();
+
+      const cases: Array<{ name: string; content: string; expected: string; env?: NodeJS.ProcessEnv }> = [
+        {
+          name: "co-author trailer with allowlisted token",
+          content: `// ok\n// ${["Co", "Authored", "By"].join("-")}: ${ai("Cla", "ude")} <qa@example.com>\n`,
+          expected: "src/skills/targets.ts:2  ai-attribution",
+        },
+        {
+          name: "generated-by attribution line",
+          content: `// ${["Gener", "ated"].join("")} by an AI assistant\n`,
+          expected: "src/skills/targets.ts:1  ai-attribution",
+        },
+        {
+          name: "excluded AI name (provider 1)",
+          content: `const x = "${ai("anthro", "pic")}";\n`,
+          expected: "src/skills/targets.ts:1  ai-attribution",
+        },
+        {
+          name: "excluded AI name (provider 2)",
+          content: `const x = "${ai("open", "ai")}";\n`,
+          expected: "src/skills/targets.ts:1  ai-attribution",
+        },
+        {
+          name: "excluded AI name (chat tool)",
+          content: `const x = "${ai("chat", "gpt")}";\n`,
+          expected: "src/skills/targets.ts:1  ai-attribution",
+        },
+        {
+          name: "excluded AI name (model family)",
+          content: `const x = "${ai("deep", "seek")}";\n`,
+          expected: "src/skills/targets.ts:1  ai-attribution",
+        },
+        {
+          name: "excluded AI name (short alias)",
+          content: `const x = "${ai("a", "gy")}";\n`,
+          expected: "src/skills/targets.ts:1  ai-attribution",
+        },
+        {
+          name: "invisible-character obfuscated allowlisted name",
+          content: `const x = "${ai("cl", "a")}\u200b${ai("u", "de")}";\n`,
+          expected: "src/skills/targets.ts:1  ai-attribution",
+        },
+        {
+          name: "non-allowlisted denylist entry",
+          content: `const x = "${ai("cla", "ude")} zzquartz";\n`,
+          expected: "src/skills/targets.ts:1  denylist entry #1 matched",
+          env: { NEUTRALITY_DENYLIST: "zzquartz" },
+        },
+        {
+          name: "excluded tool token in denylist",
+          content: `const x = "${ai("or", "ca")}";\n`,
+          expected: "src/skills/targets.ts:1  denylist entry #1 matched",
+          env: { NEUTRALITY_DENYLIST: ai("or", "ca") },
+        },
+        {
+          name: "disallowed URL",
+          content: `const u = "${url(foreignHost())}";\n`,
+          expected: "src/skills/targets.ts:1  url-host",
+        },
+        {
+          name: "non-loopback IPv4",
+          content: `const host = "${ip(10, 1, 2, 3)}";\n`,
+          expected: "src/skills/targets.ts:1  ipv4",
+        },
+        {
+          name: "tilde home path",
+          content: `const p = "${["~", "notes"].join("/")}";\n`,
+          expected: "src/skills/targets.ts:1  home-path",
+        },
+        {
+          name: "tilde dotdir home path with allowlisted token",
+          content: `const p = "${["~", `.${ai("cla", "ude")}`, "skills"].join("/")}";\n`,
+          expected: "src/skills/targets.ts:1  home-path",
+        },
+        {
+          name: "tilde config home path with allowlisted token",
+          content: `const p = "${["~", ".config", ai("open", "code"), "skills"].join("/")}";\n`,
+          expected: "src/skills/targets.ts:1  home-path",
+        },
+        {
+          name: "tilde home path directly naming allowlisted token",
+          content: `const p = "${["~", ai("cla", "ude"), "skills"].join("/")}";\n`,
+          expected: "src/skills/targets.ts:1  home-path",
+        },
+        {
+          name: "disallowed URL with allowlisted token as domain",
+          content: `const u = "${url(`${ai("cla", "ude")}.ai`, "/docs")}";\n`,
+          expected: "src/skills/targets.ts:1  url-host",
+        },
+        {
+          name: "disallowed URL with allowlisted token in look-alike host",
+          content: `const u = "${url(`example.com.${ai("cla", "ude")}.${["evil", "net"].join(".")}`, "/x")}";\n`,
+          expected: "src/skills/targets.ts:1  url-host",
+        },
+        {
+          name: "disallowed schemeless URL with allowlisted token as domain",
+          content: `const u = "${["", "", `${ai("cur", "sor")}.sh`, "install"].join("/")}";\n`,
+          expected: "src/skills/targets.ts:1  url-host",
+        },
+        {
+          name: "disallowed email with allowlisted token as domain",
+          content: `const e = "${email("team", `${ai("cur", "sor")}.sh`)}";\n`,
+          expected: "src/skills/targets.ts:1  email",
+        },
+        {
+          name: "disallowed email with allowlisted token as local-part",
+          content: `const e = "${email(ai("cla", "ude"), ["evil", "corp", "net"].join("."))}";\n`,
+          expected: "src/skills/targets.ts:1  email",
+        },
+        {
+          name: "Unix home path with allowlisted token as username",
+          content: `const p = "${homePath(ai("cla", "ude"), "project")}";\n`,
+          expected: "src/skills/targets.ts:1  home-path",
+        },
+        {
+          name: "Windows profile path with allowlisted token as username",
+          content: `const p = "${["C:", "Users", ai("cur", "sor"), "dev"].join("\\")}";\n`,
+          expected: "src/skills/targets.ts:1  home-path",
+        },
+        {
+          name: "known token shape containing allowlisted token",
+          content: `const k = "${"sk"}-${ai("cla", "ude")}-1234567890abcdefghij";\n`,
+          expected: "src/skills/targets.ts:1  token-like",
+        },
+        {
+          name: "allowlisted token with trailing combining mark",
+          content: `const x = "${ai("cla", "ude")}\u0301";\n`,
+          expected: "src/skills/targets.ts:1  ai-attribution",
+        },
+        {
+          name: "allowlisted token glued to prefix via zero-width space",
+          content: `const x = "x\u200b${ai("cla", "ude")}";\n`,
+          expected: "src/skills/targets.ts:1  ai-attribution",
+        },
+        {
+          name: "allowlisted token glued to suffix via zero-width space",
+          content: `const x = "${ai("cla", "ude")}\u200bx";\n`,
+          expected: "src/skills/targets.ts:1  ai-attribution",
+        },
+        {
+          name: "allowlisted token glued to prefix via astral format character",
+          content: `const x = "x\u{E0020}${ai("cla", "ude")}";\n`,
+          expected: "src/skills/targets.ts:1  ai-attribution",
+        },
+        {
+          name: "allowlisted token glued to suffix via astral format character",
+          content: `const x = "${ai("cla", "ude")}\u{E0020}x";\n`,
+          expected: "src/skills/targets.ts:1  ai-attribution",
+        },
+        {
+          name: "allowlisted token with adjacent fullwidth letter under denylist",
+          content: `const x = "${ai("cla", "ude")}\uFF43orp";\n`,
+          expected: "src/skills/targets.ts:1  denylist entry #1 matched",
+          env: { NEUTRALITY_DENYLIST: `${ai("cla", "ude")}corp` },
+        },
+        {
+          name: "allowlisted token with adjacent fullwidth underscore under denylist",
+          content: `const x = "${ai("cla", "ude")}\uFF3Finternal";\n`,
+          expected: "src/skills/targets.ts:1  denylist entry #1 matched",
+          env: { NEUTRALITY_DENYLIST: `${ai("cla", "ude")}_internal` },
+        },
+        {
+          name: "allowlisted token with adjacent accented letter under denylist",
+          content: `const x = "${ai("cla", "ude")}\u00E1";\n`,
+          expected: "src/skills/targets.ts:1  denylist entry #1 matched",
+          env: { NEUTRALITY_DENYLIST: `${ai("cla", "ude")}a` },
+        },
+        {
+          name: "allowlisted token glued to prefix via NFKD-decomposing Lm mark",
+          content: `const x = "x\uFF9E${ai("cla", "ude")}";\n`,
+          expected: "src/skills/targets.ts:1  ai-attribution",
+        },
+        {
+          name: "allowlisted token with trailing NFKD-decomposing Lm mark",
+          content: `const x = "${ai("cla", "ude")}\uFF9E";\n`,
+          expected: "src/skills/targets.ts:1  ai-attribution",
+        },
+      ];
+
+      for (const testCase of cases) {
+        errLines.length = 0;
+        outLines.length = 0;
+        write("src/skills/targets.ts", testCase.content);
+        const args = testCase.env === undefined ? ["--structural-only"] : [];
+        expect(check(args, testCase.env ?? {}), testCase.name).toBe(1);
+        expect(stderrText(), testCase.name).toContain(testCase.expected);
+      }
+    });
+
+    it("still fails non-allowlisted files, suffix-spoofed paths, and commit messages on allowlisted tokens", { timeout: 30_000 }, () => {
+      initRepo();
+      writePackage();
+      const nonAllowlistedPaths = ["src/cli.ts", "README.md", "tests/other.test.ts", "extra/src/skills/targets.ts"];
+      const aiToolTokens = [
+        ai("cla", "ude"),
+        ai("co", "dex"),
+        ai("gem", "ini"),
+        ai("co", "pilot"),
+        ai("anti", "gravity"),
+        ai("wind", "surf"),
+      ];
+
+      for (const filePath of nonAllowlistedPaths) {
+        errLines.length = 0;
+        write(filePath, `${aiToolTokens.map((token) => `const x = "${token}";`).join("\n")}\n`);
+        expect(check(["--structural-only"]), filePath).toBe(1);
+        for (let idx = 0; idx < aiToolTokens.length; idx += 1) {
+          expect(stderrText(), `${filePath}:${idx + 1}`).toContain(`${filePath}:${idx + 1}  ai-attribution`);
+        }
+        rmSync(join(dir, filePath), { force: true });
+      }
+
+      errLines.length = 0;
+      write("src/cli.ts", `const x = "${ai("open", "code")}";\n`);
+      expect(check([], { NEUTRALITY_DENYLIST: ai("open", "code") })).toBe(1);
+      expect(stderrText()).toContain("src/cli.ts:1  denylist entry #1 matched");
+
+      errLines.length = 0;
+      const msgPath = join(dir, "COMMIT_EDITMSG");
+      writeFileSync(msgPath, `feat(skills): add ${ai("cla", "ude")} support\n`);
+      expect(check(["--structural-only", "--message-file", msgPath], gitEnv())).toBe(1);
+      expect(stderrText()).toContain("commit message  ai-attribution");
+    });
+
+    it("allows compiled skill target files inside the tarball while blocking other dist files", { timeout: 30_000 }, () => {
+      initRepo();
+      write(".gitignore", "dist/\n");
+      write("package.json", JSON.stringify({ name: "fixture", version: "1.0.0", files: ["dist"] }));
+      write("dist/index.js", "export const ok = true;\n");
+      write("dist/skills/targets.js", `${validTargetRegistrySource()}\n`);
+      write("dist/skills/targets.d.ts", `export type Dir = ".${ai("cla", "ude")}" | ".${ai("co", "dex")}";\n`);
+
+      const denylist = { NEUTRALITY_DENYLIST: [ai("cla", "ude"), ai("open", "code"), "zzquartz"].join("\n") };
+      expect(check(["--tarball"], denylist)).toBe(0);
+      expect(errLines).toEqual([]);
+
+      write("dist/cli.js", `export const bad = "${ai("cla", "ude")} ${ai("open", "code")}";\n`);
+      expect(check(["--tarball"], denylist)).toBe(1);
+      expect(stderrText()).toContain("tarball:dist/cli.js:1  ai-attribution");
+      expect(stderrText()).toContain("tarball:dist/cli.js:1  denylist entry #1 matched");
+      expect(stderrText()).toContain("tarball:dist/cli.js:1  denylist entry #2 matched");
+      expect(stderrText()).not.toContain("tarball:dist/skills/targets");
+    });
+
+    it("still fails --history when a violating file is git-mv'd into an allowlisted path", { timeout: 30_000 }, () => {
+      initRepo();
+      writePackage();
+      write("src/cli.ts", `export const bad = "${ai("cla", "ude")}";\n`);
+      commit("feat: add cli");
+
+      mkdirSync(join(dir, "src", "skills"), { recursive: true });
+      git(["mv", "src/cli.ts", "src/skills/targets.ts"]);
+      commit("refactor: move targets");
+
+      expect(check(["--structural-only"])).toBe(0);
+      errLines.length = 0;
+      expect(check(["--structural-only", "--history"])).toBe(1);
+      expect(stderrText()).toMatch(/git history src\/cli\.ts \(blob [0-9a-f]{7}\):1 {2}ai-attribution/);
+
+      errLines.length = 0;
+      expect(check(["--history"], { NEUTRALITY_DENYLIST: ai("cla", "ude") })).toBe(1);
+      expect(stderrText()).toMatch(/git history src\/cli\.ts \(blob [0-9a-f]{7}\):1 {2}denylist entry #1 matched/);
+    });
+
+    it("still fails --history when .gitignore with a bare disallowed AI name is git-mv'd into an allowlisted path", { timeout: 30_000 }, () => {
+      initRepo();
+      writePackage();
+      write(".gitignore", `${ai("cla", "ude")}\n`);
+      commit("chore: add ignore file");
+
+      mkdirSync(join(dir, "src", "skills"), { recursive: true });
+      git(["mv", ".gitignore", "src/skills/targets.ts"]);
+      commit("refactor: move file to targets");
+
+      expect(check(["--structural-only"])).toBe(0);
+      errLines.length = 0;
+      expect(check(["--structural-only", "--history"])).toBe(1);
+      expect(stderrText()).toMatch(/git history \.gitignore \(blob [0-9a-f]{7}\):1 {2}ai-attribution/);
+
+      errLines.length = 0;
+      expect(check(["--history"], { NEUTRALITY_DENYLIST: ai("cla", "ude") })).toBe(1);
+      expect(stderrText()).toMatch(/git history \.gitignore \(blob [0-9a-f]{7}\):1 {2}denylist entry #1 matched/);
+    });
+
+    it("still fails --history when an allowlisted path with .gitignore-only content is git-mv'd into .gitignore", { timeout: 30_000 }, () => {
+      initRepo();
+      writePackage();
+      write("src/skills/targets.ts", `.${ai("or", "ca")}/\n`);
+      commit("feat: add targets fixture");
+
+      git(["mv", "src/skills/targets.ts", ".gitignore"]);
+      commit("refactor: move targets to ignore file");
+
+      const denylist = { NEUTRALITY_DENYLIST: ai("or", "ca") };
+      expect(check([], denylist)).toBe(0);
+
+      errLines.length = 0;
+      expect(check(["--history"], denylist)).toBe(1);
+      expect(stderrText()).toMatch(/git history src\/skills\/targets\.ts \(blob [0-9a-f]{7}\):1 {2}denylist entry #1 matched/);
     });
   });
 

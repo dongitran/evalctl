@@ -29,6 +29,12 @@ term, plus a private denylist that is never committed. The denylist is read from
 file, the line and the rule (or the denylist entry's number), never the matched text, because CI logs of a public
 repository are public.
 
+Global agent skill directory definitions live exclusively in `src/skills/targets.ts` (together with its compiled
+output `dist/skills/targets.js` and `dist/skills/targets.d.ts`, plus `tests/skills/targets.test.ts`), where
+`scripts/check-neutrality.mjs` narrows only the exact allowlisted directory and environment-variable tokens while
+keeping attribution trailers, disallowed names, URLs, home paths, obfuscated spellings and the private denylist
+enforced everywhere.
+
 ## Setup
 
 ```sh
