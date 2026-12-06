@@ -31,6 +31,7 @@ the network, its published package contents, and its CI/release workflows.
 
 ## Supply-chain and release protections
 
+- **Trusted publishing.** Releases are published from GitHub Actions via npm trusted publishing (OIDC, no long-lived npm token) with cryptographic provenance, using a verified tarball whose SHA-512 digest is checked before publish.
 - **Pinned workflows.** Every GitHub Actions step is pinned to a full commit SHA, uses least-privilege job permissions (`permissions: {}` at workflow scope), disables git credential persistence (`persist-credentials: false`), and installs development tooling with `npm ci --ignore-scripts`.
 - **Automated security checks.** Workflows and Dependabot configuration are audited by `zizmor` and CodeQL (`actions`); source and scripts are scanned by CodeQL (`javascript-typescript` with `security-extended`); pull requests run dependency review and neutrality checks; a weekly workflow audits dependencies and verifies registry signatures.
 - **Verifying a release.** After installing `evalctl`, verify registry signatures and provenance attestations with `npm audit signatures`, and compare the package integrity digest against the registry metadata with `npm view evalctl dist.integrity`.
