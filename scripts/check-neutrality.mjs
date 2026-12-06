@@ -24,7 +24,7 @@
  *   --show             print offending structural values locally (refused when CI is set)
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -361,11 +361,21 @@ export function loadDenylist({ env = process.env, home = homedir() } = {}) {
     return { patterns: parseDenylist(fromEnv), source: "NEUTRALITY_DENYLIST" };
   }
   const file = join(home, ".config", "evalctl-neutrality", "denylist.txt");
-  if (existsSync(file)) {
-    const mode = statSync(file).mode & 0o077;
-    return { patterns: parseDenylist(readFileSync(file, "utf8")), source: file, looseMode: process.platform !== "win32" && mode !== 0 };
+  let fd;
+  try {
+    fd = openSync(file, "r");
+  } catch (err) {
+    if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") {
+      return { patterns: [], source: null };
+    }
+    throw err;
   }
-  return { patterns: [], source: null };
+  try {
+    const mode = fstatSync(fd).mode & 0o077;
+    return { patterns: parseDenylist(readFileSync(fd, "utf8")), source: file, looseMode: process.platform !== "win32" && mode !== 0 };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 const foldLower = (text) => fold(text).toLowerCase();
