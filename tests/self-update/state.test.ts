@@ -1,6 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import {
   chmodSync,
+  constants,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -15,7 +16,22 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const fsHooks = vi.hoisted(() => ({
+  onOpenSync: undefined as ((filePath: unknown, flags: unknown) => void) | undefined,
+}));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    openSync: ((...args: Parameters<typeof actual.openSync>) => {
+      fsHooks.onOpenSync?.(args[0], args[1]);
+      return actual.openSync(...args);
+    }) as typeof actual.openSync,
+  };
+});
 import {
   acquireUpdateLock,
   clearFailure,
@@ -117,6 +133,7 @@ describe("inspectStateDirWritable", () => {
   });
 
   afterEach(() => {
+    fsHooks.onOpenSync = undefined;
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -185,6 +202,7 @@ describe("readUpdateState, writeUpdateState, clearFailure, and patchUpdateState"
   });
 
   afterEach(() => {
+    fsHooks.onOpenSync = undefined;
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -369,6 +387,7 @@ describe("acquireUpdateLock", () => {
   });
 
   afterEach(() => {
+    fsHooks.onOpenSync = undefined;
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -551,6 +570,50 @@ describe("acquireUpdateLock", () => {
     expect(existsSync(`${lockPath}.reap`)).toBe(false);
     const winner = JSON.parse(readFileSync(lockPath, "utf8")) as Record<string, unknown>;
     expect(winner["token"]).toBe("winner-b");
+  });
+
+  it("guards stale .reap self-reaping with owner-token verification and falls back to unlink on corrupt .reap", () => {
+    const lockPath = resolveUpdateLockPath(dir);
+    const reapPath = `${lockPath}.reap`;
+    const t0 = new Date("2026-12-06T12:00:00.000Z");
+
+    // Stale main lock and stale abandoned .reap lock with token
+    writeFileSync(lockPath, JSON.stringify({ pid: 999999, token: "stale-main", at: t0.toISOString() }));
+    utimesSync(lockPath, t0, t0);
+    const tReap = new Date(t0.getTime() + DEFAULT_LOCK_STALE_MS + 5_000);
+    writeFileSync(reapPath, JSON.stringify({ pid: process.pid, token: "abandoned-reap", at: tReap.toISOString() }));
+    utimesSync(reapPath, tReap, tReap);
+
+    const tNow = new Date(tReap.getTime() + REAP_LOCK_STALE_MS + 1_000);
+    let reapReadOpens = 0;
+    fsHooks.onOpenSync = (filePath, flags) => {
+      if (
+        filePath === reapPath &&
+        typeof flags === "number" &&
+        (flags & (constants.O_WRONLY | constants.O_RDWR)) === 0
+      ) {
+        reapReadOpens += 1;
+        if (reapReadOpens === 2) {
+          // Simulate Process B replacing the abandoned .reap lock before Process C's releaseOwnedFile verifies the token
+          writeFileSync(reapPath, JSON.stringify({ pid: process.pid, token: "winner-reap", at: tNow.toISOString() }));
+          utimesSync(reapPath, tNow, tNow);
+        }
+      }
+    };
+
+    const contended = acquireUpdateLock(lockPath, { now: tNow, isPidAlive: () => true });
+    expect(reapReadOpens).toBe(2);
+    expect(contended).toBeUndefined();
+    expect(JSON.parse(readFileSync(reapPath, "utf8"))).toMatchObject({ token: "winner-reap" });
+
+    // Fallback: corrupt stale .reap without a valid JSON token is still unlinked and recovered
+    fsHooks.onOpenSync = undefined;
+    writeFileSync(reapPath, "{corrupt");
+    utimesSync(reapPath, tReap, tReap);
+    const recovered = acquireUpdateLock(lockPath, { now: tNow, isPidAlive: () => true });
+    expect(recovered).toBeDefined();
+    expect(existsSync(reapPath)).toBe(false);
+    recovered?.release();
   });
 
   it.skipIf(!posix)("refuses symlinked lock parent directory, symlinked update.lock, and symlinked .reap", () => {

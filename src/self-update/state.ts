@@ -396,7 +396,12 @@ function acquireReapLock(reapPath: string, now: Date): { readonly token: string;
     return undefined;
   }
 
-  unlinkIfPresent(reapPath);
+  const reapData = readLockJson(reapPath);
+  if (reapData !== undefined && Object.hasOwn(reapData, "token") && typeof reapData["token"] === "string") {
+    releaseOwnedFile(reapPath, reapData["token"]);
+  } else {
+    unlinkIfPresent(reapPath);
+  }
   if (createExclusiveLockFile(reapPath, process.pid, token, now)) {
     return { token, release: () => releaseOwnedFile(reapPath, token) };
   }

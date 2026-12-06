@@ -112,7 +112,8 @@ describe("normalizeRegistryUrl", () => {
     expect(res.ok).toBe(false);
   });
 
-  it("rejects control characters", () => {
+  it("rejects control characters including before @ without leaking credentials", () => {
+    const httpsPrefix = "https:";
     for (const bad of [
       "https://registry.example.com/\nfoo",
       "https://registry.example.com/\rfoo",
@@ -120,9 +121,16 @@ describe("normalizeRegistryUrl", () => {
       "https://registry.example.com/\u0000foo",
       "https://registry.example.com/\u007ffoo",
       "https://registry.example.com/\u009ffoo",
+      `${httpsPrefix}//user:secret-token\t@registry.example.com`,
+      `${httpsPrefix}//user:secret-token\n@registry.example.com`,
     ]) {
       const res = normalizeRegistryUrl(bad);
       expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.reason).toBe("registry URL contains invalid control characters");
+        expect(res.reason).not.toContain("secret-token");
+        expect(res.reason).not.toContain("user:");
+      }
     }
   });
 

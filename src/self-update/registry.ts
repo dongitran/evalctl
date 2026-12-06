@@ -63,7 +63,7 @@ export function normalizeRegistryUrl(raw: string | undefined): NormalizeRegistry
     return { ok: false, reason: "registry URL is empty" };
   }
   if (CONTROL_CHAR_RE.test(text)) {
-    return { ok: false, reason: sanitizeFailureReason(`registry URL contains invalid control characters: ${redactUrl(text)}`) };
+    return { ok: false, reason: "registry URL contains invalid control characters" };
   }
   const authority = AUTHORITY_RE.exec(text)?.[1] ?? "";
   if (authority.includes("@") || text.includes("?") || text.includes("#")) {
