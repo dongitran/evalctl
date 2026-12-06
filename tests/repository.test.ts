@@ -2,6 +2,11 @@ import { readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { GLOBAL_OPTIONS } from "../src/cli.js";
+import { isReservedScenarioId } from "../src/commands/common.js";
+import { buildRegistry } from "../src/commands/index.js";
+import { ENV_CONFIG, ENV_SERVER, ENV_TOKEN } from "../src/config.js";
+import { EXIT_AUTH, EXIT_CONFLICT, EXIT_OK, EXIT_RUN_FAILED, EXIT_RUNTIME, EXIT_VALIDATION } from "../src/errors.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (path: string): string => readFileSync(join(root, path), "utf8");
@@ -127,5 +132,104 @@ describe("documentation", () => {
     const text = read("SECURITY.md");
     expect(text).toContain("EVALCTL_TOKEN");
     expect(text).toContain("bound to the server origin");
+  });
+});
+
+describe("agent skill", () => {
+  const skill = read("skills/evalctl/SKILL.md");
+
+  it("declares valid Agent Skills YAML frontmatter with a concise trigger description", () => {
+    const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(skill);
+    expect(match).not.toBeNull();
+    const frontmatter = match?.[1] ?? "";
+    expect(frontmatter.length).toBeLessThanOrEqual(1024);
+
+    const fields = new Map<string, string>();
+    for (const rawLine of frontmatter.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line === "") {
+        continue;
+      }
+      const sep = line.indexOf(":");
+      expect(sep, line).toBeGreaterThan(0);
+      fields.set(line.slice(0, sep).trim(), line.slice(sep + 1).trim());
+    }
+    expect([...fields.keys()].sort()).toEqual(["description", "name"]);
+    expect(fields.get("name")).toBe("evalctl");
+
+    const rawDesc = fields.get("description") ?? "";
+    const quoted = (rawDesc.startsWith('"') && rawDesc.endsWith('"')) || (rawDesc.startsWith("'") && rawDesc.endsWith("'"));
+    if (!quoted) {
+      expect(rawDesc).not.toContain(": ");
+    }
+    const description = quoted ? rawDesc.slice(1, -1) : rawDesc;
+    expect(description.startsWith("Use when ")).toBe(true);
+    expect(description.length).toBeLessThanOrEqual(500);
+  });
+
+  it("covers every registered CLI command and subcommand without prefix or prose false positives", () => {
+    for (const command of buildRegistry()) {
+      if (command.subcommands === undefined) {
+        expect(skill, command.name).toMatch(new RegExp(`(?:\\bevalctl |\\\`)\\b${command.name}(?:\\s|\\\`)`));
+      } else {
+        for (const sub of command.subcommands) {
+          expect(skill, `${command.name} ${sub.name}`).toMatch(
+            new RegExp(`(?:\\bevalctl |\\\`)\\b${command.name}\\s+${sub.name}(?:\\s|\\\`)`),
+          );
+        }
+      }
+    }
+  });
+
+  it("documents every global option, environment variable, exit code, and reserved scenario ID", () => {
+    for (const opt of Object.keys(GLOBAL_OPTIONS)) {
+      expect(skill, `--${opt}`).toContain(`--${opt}`);
+    }
+    for (const envVar of [ENV_SERVER, ENV_TOKEN, ENV_CONFIG, "EVALCTL_DEBUG"]) {
+      expect(skill, envVar).toContain(envVar);
+    }
+    for (const code of [EXIT_OK, EXIT_RUNTIME, EXIT_VALIDATION, EXIT_AUTH, EXIT_CONFLICT, EXIT_RUN_FAILED]) {
+      expect(skill, `exit ${code}`).toContain(`| \`${code}\` |`);
+    }
+    for (const word of ["all", "concurrent", "meta", "export", "validate"]) {
+      expect(isReservedScenarioId(word), word).toBe(true);
+      expect(skill, `reserved ${word}`).toContain(`\`${word}\``);
+    }
+  });
+
+  it("documents confirmation (--yes) and warning acknowledgement (--ack) commands from the registry", () => {
+    const yesCommands: string[] = [];
+    const ackCommands: string[] = [];
+    for (const command of buildRegistry()) {
+      const specs = command.subcommands
+        ? command.subcommands.map((sub) => ({ label: `${command.name} ${sub.name}`, options: sub.options }))
+        : [{ label: command.name, options: command.options }];
+      for (const spec of specs) {
+        if (spec.options?.["yes"]) {
+          yesCommands.push(spec.label);
+        }
+        if (spec.options?.["ack"]) {
+          ackCommands.push(spec.label);
+        }
+      }
+    }
+    const rulesMatch = /^## Core Operating Rules\r?\n([\s\S]*?)(?=\r?\n## )/m.exec(skill);
+    expect(rulesMatch).not.toBeNull();
+    const rulesSection = rulesMatch?.[1] ?? "";
+    for (const label of yesCommands) {
+      expect(rulesSection, `--yes command ${label}`).toContain(`\`${label}\``);
+    }
+    const ackMatch = /^### [^\r\n]*`--ack`[^\r\n]*\r?\n([\s\S]*?)(?=\r?\n### |\r?\n## )/m.exec(skill);
+    expect(ackMatch).not.toBeNull();
+    const ackSection = ackMatch?.[1] ?? "";
+    for (const label of ackCommands) {
+      expect(ackSection, `--ack command ${label}`).toContain(`\`${label}\``);
+    }
+  });
+
+  it("is linked from README.md with the install command", () => {
+    const readme = read("README.md");
+    expect(readme).toContain("skills/evalctl/SKILL.md");
+    expect(readme).toContain("npx skills add dongitran/evalctl");
   });
 });
