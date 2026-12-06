@@ -678,6 +678,69 @@ describe("tokens", () => {
       expect(fake.requests).toHaveLength(before);
     });
 
+    it("also clears the local saved login when revoking the currently saved token", async () => {
+      await signedIn();
+      const currentId = String(saved()["token_id"]);
+      const result = await run(["tokens", "revoke", currentId], sandbox);
+      expect(result.code).toBe(0);
+      expect(saved()).not.toHaveProperty("token");
+      expect(saved()).not.toHaveProperty("token_id");
+    });
+
+    it("fails fast with exit 3 on revoke-all without prompting when not logged in", async () => {
+      const result = await run(["tokens", "revoke-all", "--server", fake.url], sandbox);
+      expect(result.code).toBe(3);
+      expect(result.stderr).toContain("No API token configured.");
+    });
+
+    it("clears local login offline with logout --local and hints --local on unreachable server", async () => {
+      await signedIn();
+      const gone = await startFakeServer();
+      const deadUrl = gone.url;
+      await gone.close();
+      writeFileSync(sandbox.configPath, JSON.stringify({ ...saved(), server: deadUrl }));
+
+      const failed = await run(["logout"], sandbox);
+      expect(failed.code).toBe(1);
+      expect(failed.stderr).toContain("--local");
+      expect(saved()).toHaveProperty("token");
+
+      const dry = await run(["logout", "--local", "--dry-run", "--json"], sandbox);
+      expect(dry.code).toBe(0);
+      expect(parse(dry.stdout)).toMatchObject({ would_revoke_server: false, would_clear_config: true });
+
+      const local = await run(["logout", "--local", "--json"], sandbox);
+      expect(local.code).toBe(0);
+      expect(parse(local.stdout)).toMatchObject({ ok: true, server_revoked: false, config_cleared: true });
+      expect(saved()).not.toHaveProperty("token");
+    });
+
+    it("gives an actionable hint on token_limit_reached and refuses TTY --password-stdin without --email", async () => {
+      fake.state.scripted.set("POST /api/tokens", { status: 429, body: { error: "token_limit_reached", message: "Too many tokens." } });
+      const capped = await run(["login", "--server", fake.url, "--email", EMAIL, "--password-stdin"], sandbox, { stdin: PASSWORD });
+      expect(capped.code).toBe(1);
+      expect(capped.stderr).toContain("tokens revoke");
+
+      const ttyMismatch = await run(["login", "--server", fake.url, "--password-stdin"], sandbox, { tty: [] });
+      expect(ttyMismatch.code).toBe(2);
+      expect(ttyMismatch.stderr).toContain("Pass --email when using --password-stdin.");
+    });
+
+    it("marks a protocol check failure in doctor when the server advertises a newer CLI min-version", async () => {
+      await signedIn();
+      fake.state.scripted.set("GET /api/me", {
+        status: 200,
+        headers: { "x-eval-cli-min-version": "99" },
+        body: { auth: true, email: EMAIL, scope: { every: true } },
+      });
+      const result = await run(["doctor", "--json"], sandbox);
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("CLI protocol v99");
+      expect(parse(result.stdout)["checks"]).toEqual(
+        expect.arrayContaining([expect.objectContaining({ name: "protocol", ok: false })]),
+      );
+    });
+
     it("exits 3 for a read-only token and keeps the saved login", async () => {
       await signedIn(["--scope", "read"]);
       const result = await run(["tokens", "revoke-all", "--yes"], sandbox);
@@ -696,7 +759,8 @@ describe("whoami", () => {
     expect(result.stdout).toBe(
       [
         `Email: ${EMAIL}`,
-        'Scope: {"every":false,"places":[{"community":"acme","channel":"evals"}]}',
+        "Scope: acme / #evals",
+        "Token scope: read_write",
         "Place: acme / #evals (rev abcdef01)",
         "Permissions: can_edit=true, can_run=true",
         "Eligible twins: Example Agent, Beta Agent",
@@ -705,9 +769,22 @@ describe("whoami", () => {
     );
   });
 
-  it("shows a read-only token's permissions", async () => {
+  it("shows a read-only token's permissions and formats all-places or disabled-auth identities", async () => {
     await signedIn(["--scope", "read"]);
-    expect((await run(["whoami"], sandbox)).stdout).toContain("Permissions: can_edit=false, can_run=false");
+    const readOut = (await run(["whoami"], sandbox)).stdout;
+    expect(readOut).toContain("Token scope: read");
+    expect(readOut).toContain("Permissions: can_edit=false, can_run=false");
+
+    fake.state.scripted.set("GET /api/me", { status: 200, body: { auth: true, email: EMAIL, scope: { every: true } } });
+    expect((await run(["whoami"], sandbox)).stdout).toContain("Scope: all places");
+
+    fake.state.scripted.set("GET /api/me", { status: 200, body: { auth: false } });
+    expect((await run(["whoami"], sandbox)).stdout).toContain("Email: (auth disabled)");
+
+    fake.state.scripted.set("GET /api/me", { status: 200, body: {} });
+    const bad = await run(["whoami"], sandbox);
+    expect(bad.code).toBe(1);
+    expect(bad.stderr).toContain('"auth" field is missing');
   });
 
   it("answers --json with both replies", async () => {

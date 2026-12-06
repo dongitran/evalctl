@@ -209,6 +209,19 @@ describe("promptLine", () => {
     input.end();
     expect(await pending).toBe("");
   });
+
+  it("aborts cleanly on Ctrl-C on an interactive terminal", async () => {
+    const input = tty();
+    const output = new CaptureStream();
+    const pending = promptLine("Email: ", { input, output });
+    await tick();
+    input.write("\u0003");
+    const err = await pending.catch((caught: unknown) => caught);
+    expect(err).toBeInstanceOf(CliError);
+    expect((err as CliError).exitCode).toBe(EXIT_RUNTIME);
+    expect((err as CliError).message).toBe("Aborted.");
+    expect(output.text()).toContain("\n");
+  });
 });
 
 describe("readStdin", () => {

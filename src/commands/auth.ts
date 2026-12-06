@@ -9,13 +9,14 @@ import {
   withoutTokenFields,
   ENV_TOKEN,
   ENV_SERVER,
+  TOKEN_CONFIG_KEYS,
   normalizeServerUrl,
 } from "../config.js";
 import type { CommandContext, CommandSpec } from "../context.js";
-import { assertCanConfirm, yes } from "./common.js";
-import { CliError, EXIT_OK, EXIT_RUNTIME, EXIT_VALIDATION } from "../errors.js";
+import { confirmAction, yes } from "./common.js";
+import { CliError, EXIT_AUTH, EXIT_OK, EXIT_RUNTIME, EXIT_VALIDATION } from "../errors.js";
 import { displayText, emitJson, errOut, formatTable, formatTimestamp, out } from "../output.js";
-import { confirmPrompt, promptLine, promptPassword, readStdin, type PromptIO } from "../prompt.js";
+import { promptLine, promptPassword, readStdin, type PromptIO } from "../prompt.js";
 import { asArray, isObject, nonEmptyString, utcNowIso, type JsonObject } from "../util.js";
 
 function promptIO(ctx: CommandContext): PromptIO {
@@ -100,6 +101,9 @@ export async function cmdLogin(ctx: CommandContext): Promise<number> {
     if (io.stdin.isTTY !== true) {
       throw new CliError("Pass --email when stdin is not interactive.", { exitCode: EXIT_VALIDATION });
     }
+    if (ctx.flag("password-stdin")) {
+      throw new CliError("Pass --email when using --password-stdin.", { exitCode: EXIT_VALIDATION });
+    }
     email = (await promptLine("Email: ", promptIO(ctx))).trim();
   }
   const password = ctx.flag("password-stdin") ? await readStdin(io.stdin) : await promptPassword("Password: ", promptIO(ctx));
@@ -115,23 +119,35 @@ export async function cmdLogin(ctx: CommandContext): Promise<number> {
     payload["idle_s"] = idleSeconds;
   }
   const anonymous = new ApiClient(serverUrl, null, io.clientOptions);
-  const { body: res } = await anonymous.request("POST", "/api/tokens", { jsonBody: payload, requireAuth: false });
+  let res: JsonObject;
+  try {
+    ({ body: res } = await anonymous.request("POST", "/api/tokens", { jsonBody: payload, requireAuth: false }));
+  } catch (err) {
+    if (err instanceof CliError && err.payload["error"] === "token_limit_reached") {
+      throw new CliError(
+        `${err.message} Run 'evalctl tokens list' and 'evalctl tokens revoke <id>' (or 'evalctl tokens revoke-all') to free a slot.`,
+        { exitCode: err.exitCode, payload: err.payload, retryable: err.retryable, retryAfter: err.retryAfter },
+      );
+    }
+    throw err;
+  }
 
   const token = requireField(res, "token");
-  const saved: JsonObject = {
-    ...cfg,
-    server: serverUrl,
-    token,
-    token_id: requireField(res, "token_id"),
-    email: requireField(res, "email"),
-    scope: requireField(res, "scope"),
-    label: res["label"] ?? label,
-    abs_expires: res["abs_expires"] ?? null,
-    idle_seconds: res["idle_seconds"] ?? null,
-    saved_at: utcNowIso(),
-  };
-  delete saved["password"];
+  let saved: JsonObject;
   try {
+    saved = {
+      ...cfg,
+      server: serverUrl,
+      token,
+      token_id: requireField(res, "token_id"),
+      email: requireField(res, "email"),
+      scope: requireField(res, "scope"),
+      label: res["label"] ?? label,
+      abs_expires: res["abs_expires"] ?? null,
+      idle_seconds: res["idle_seconds"] ?? null,
+      saved_at: utcNowIso(),
+    };
+    delete saved["password"];
     saveConfig(ctx.configPath, saved);
   } catch (err) {
     // A token nobody can read back would live on the server unused; take it away again before reporting.
@@ -160,6 +176,7 @@ export async function cmdLogin(ctx: CommandContext): Promise<number> {
 /** `logout`: revokes the token on the server and removes it from the config file. */
 export async function cmdLogout(ctx: CommandContext): Promise<number> {
   const { global: g, io } = ctx;
+  const localOnly = ctx.flag("local");
   const cfg = ctx.config();
   const rawServer = nonEmptyString(g.server) ?? nonEmptyString(io.env[ENV_SERVER]) ?? nonEmptyString(cfg["server"]);
   const serverUrl = rawServer === undefined ? null : normalizeServerUrl(rawServer);
@@ -169,14 +186,15 @@ export async function cmdLogout(ctx: CommandContext): Promise<number> {
   // The saved login is cleared only when this run is about that login: never by an environment token or another server.
   const clearsSavedLogin =
     envToken === undefined && (serverUrl === null || (savedServer !== undefined && sameServerOrigin(serverUrl, savedServer)));
+  const hasSavedTokenFields = TOKEN_CONFIG_KEYS.some((key) => key in cfg);
 
   if (g.dryRun) {
     const info = {
       ok: true,
       dry_run: true,
       server: serverUrl,
-      would_revoke_server: token !== null && serverUrl !== null,
-      would_clear_config: clearsSavedLogin && ["token", "token_id"].some((key) => key in cfg),
+      would_revoke_server: !localOnly && token !== null && serverUrl !== null,
+      would_clear_config: clearsSavedLogin && hasSavedTokenFields,
     };
     if (g.json) {
       emitJson(info);
@@ -191,13 +209,30 @@ export async function cmdLogout(ctx: CommandContext): Promise<number> {
 
   let serverRevoked = false;
   let note = "";
-  if (token !== null && serverUrl !== null) {
+  if (localOnly) {
+    note =
+      token !== null || (clearsSavedLogin && hasSavedTokenFields)
+        ? "Skipped server revocation (--local); the token may remain active on the server until expiry."
+        : "No active token configured.";
+  } else if (token !== null && serverUrl !== null) {
     const client = new ApiClient(serverUrl, token, io.clientOptions);
-    const { status } = await client.request("DELETE", "/api/tokens/current", { allowStatuses: [401] });
-    if (status === 200) {
-      serverRevoked = true;
-    } else {
-      note = "Token was already expired or revoked on server.";
+    try {
+      const { status } = await client.request("DELETE", "/api/tokens/current", { allowStatuses: [401] });
+      if (status === 200) {
+        serverRevoked = true;
+      } else {
+        note = "Token was already expired or revoked on server.";
+      }
+    } catch (err) {
+      if (err instanceof CliError && clearsSavedLogin && hasSavedTokenFields) {
+        throw new CliError(`${err.message} Pass --local to clear the saved login locally without contacting the server.`, {
+          exitCode: err.exitCode,
+          payload: err.payload,
+          retryable: err.retryable,
+          retryAfter: err.retryAfter,
+        });
+      }
+      throw err;
     }
   } else if (token === null) {
     note = "No active token configured.";
@@ -229,7 +264,8 @@ export async function cmdLogout(ctx: CommandContext): Promise<number> {
 }
 
 async function tokensList(ctx: CommandContext): Promise<number> {
-  const { body } = await ctx.client().request("GET", "/api/tokens");
+  const client = ctx.client();
+  const { body } = await client.request("GET", "/api/tokens");
   if (ctx.global.json) {
     emitJson(body);
     return EXIT_OK;
@@ -248,6 +284,18 @@ async function tokensList(ctx: CommandContext): Promise<number> {
     formatTimestamp(t["abs_expires"]),
   ]);
   out(formatTable(["TOKEN_ID", "PREFIX", "SCOPE", "LABEL", "LAST_USED", "EXPIRES"], rows));
+  const cfg = ctx.config();
+  const savedServer = nonEmptyString(cfg["server"]);
+  const savedTokenId = nonEmptyString(cfg["token_id"]);
+  if (
+    nonEmptyString(ctx.io.env[ENV_TOKEN]) === undefined &&
+    savedServer !== undefined &&
+    sameServerOrigin(client.serverUrl, savedServer) &&
+    savedTokenId !== undefined &&
+    tokens.some((t) => t["token_id"] === savedTokenId)
+  ) {
+    out(`Current login: ${displayText(savedTokenId)}`);
+  }
   return EXIT_OK;
 }
 
@@ -264,7 +312,23 @@ async function tokensRevoke(ctx: CommandContext): Promise<number> {
     }
     return EXIT_OK;
   }
-  const { body } = await ctx.client().request("DELETE", `/api/tokens/${encodeURIComponent(tokenId)}`);
+  const client = ctx.client();
+  const { body } = await client.request("DELETE", `/api/tokens/${encodeURIComponent(tokenId)}`);
+  const cfg = ctx.config();
+  const savedServer = nonEmptyString(cfg["server"]);
+  const savedTokenId = nonEmptyString(cfg["token_id"]);
+  if (
+    nonEmptyString(ctx.io.env[ENV_TOKEN]) === undefined &&
+    savedServer !== undefined &&
+    sameServerOrigin(client.serverUrl, savedServer) &&
+    savedTokenId !== undefined &&
+    (tokenId === savedTokenId || tokenId === "current" || body["token_id"] === savedTokenId)
+  ) {
+    const { config, removed } = withoutTokenFields(cfg);
+    if (removed) {
+      saveConfig(ctx.configPath, config);
+    }
+  }
   if (ctx.global.json) {
     emitJson(body);
   } else {
@@ -283,12 +347,14 @@ async function tokensRevokeAll(ctx: CommandContext): Promise<number> {
     }
     return EXIT_OK;
   }
-  assertCanConfirm(ctx);
-  const confirmed = await confirmPrompt("Revoke ALL API tokens for this account? [y/N]: ", ctx.flag("yes"), promptIO(ctx));
-  if (!confirmed) {
-    throw new CliError("Aborted token revocation. Pass --yes to confirm without a prompt.", { exitCode: EXIT_RUNTIME });
-  }
   const client = ctx.client();
+  if (client.token === null) {
+    throw new CliError("No API token configured. Run 'login' or set EVALCTL_TOKEN.", {
+      exitCode: EXIT_AUTH,
+      payload: { ok: false, error: "not_logged_in", message: "No API token configured." },
+    });
+  }
+  await confirmAction(ctx, "Revoke ALL API tokens for this account? [y/N]: ", "Aborted token revocation.");
   const { body } = await client.request("POST", "/api/tokens/revoke-all", { jsonBody: {} });
   const cfg = ctx.config();
   const savedServer = nonEmptyString(cfg["server"]);
@@ -312,7 +378,7 @@ export const authCommands: readonly CommandSpec[] = [
   {
     name: "login",
     summary: "Sign in and store an API token",
-    usage: "login [--email EMAIL] [--password-stdin] [--scope read|read_write] [--ttl-hours N | --ttl-s N] [--idle-s N]",
+    usage: "login [--email EMAIL] [--password-stdin] [--scope read|read_write] [--label TEXT] [--ttl-hours N | --ttl-s N] [--idle-s N]",
     options: {
       email: { type: "string", placeholder: "EMAIL", description: "Account email address" },
       "password-stdin": { type: "boolean", description: "Read the password from stdin instead of prompting" },
@@ -334,7 +400,10 @@ export const authCommands: readonly CommandSpec[] = [
   {
     name: "logout",
     summary: "Revoke the current token and clear the saved login",
-    usage: "logout",
+    usage: "logout [--local]",
+    options: {
+      local: { type: "boolean", description: "Skip server revocation and clear only the saved local login" },
+    },
     positionals: { min: 0, max: 0 },
     handler: cmdLogout,
   },

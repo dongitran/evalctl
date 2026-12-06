@@ -2,7 +2,7 @@ import { hostname } from "node:os";
 import { parseArgs } from "node:util";
 import { ApiClient } from "./client.js";
 import { buildRegistry } from "./commands/index.js";
-import { loadConfig, resolveConfigPath, resolveServer, resolveToken } from "./config.js";
+import { ENV_TOKEN, loadConfig, resolveConfigPath, resolveServer, resolveToken, sameServerOrigin } from "./config.js";
 import type {
   CommandContext,
   CommandSpec,
@@ -246,7 +246,18 @@ function makeContext(parsed: Parsed, io: RuntimeIO): CommandContext {
       if (client === undefined) {
         const cfg = ctx.config();
         const serverUrl = resolveServer(parsed.global.server, cfg, io.env);
-        client = new ApiClient(serverUrl, resolveToken(cfg, serverUrl, io.env), io.clientOptions);
+        const token = resolveToken(cfg, serverUrl, io.env);
+        const savedServer = typeof cfg["server"] === "string" ? cfg["server"].trim() : "";
+        const hasSavedToken = typeof cfg["token"] === "string" && cfg["token"].trim() !== "";
+        const hasEnvToken = typeof io.env[ENV_TOKEN] === "string" && io.env[ENV_TOKEN].trim() !== "";
+        const missingTokenHint =
+          token === null && !hasEnvToken && hasSavedToken && savedServer !== "" && !sameServerOrigin(serverUrl, savedServer)
+            ? `(A saved login exists for ${savedServer}, which has a different origin.)`
+            : undefined;
+        client = new ApiClient(serverUrl, token, {
+          ...io.clientOptions,
+          ...(missingTokenHint === undefined ? {} : { missingTokenHint }),
+        });
       }
       return client;
     },

@@ -16,16 +16,27 @@ export interface PromptIO {
 
 /** Asks one visible question and returns the typed line (empty at end of input). */
 export function promptLine(question: string, io: PromptIO): Promise<string> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const rl = createInterface({ input: io.input, output: io.output, terminal: io.input.isTTY === true });
-    let answered = false;
+    let settled = false;
+    rl.once("SIGINT", () => {
+      if (!settled) {
+        settled = true;
+        rl.close();
+        io.output.write("\n");
+        reject(new CliError("Aborted.", { exitCode: EXIT_RUNTIME }));
+      }
+    });
     rl.question(question, (answer) => {
-      answered = true;
-      rl.close();
-      resolve(answer);
+      if (!settled) {
+        settled = true;
+        rl.close();
+        resolve(answer);
+      }
     });
     rl.once("close", () => {
-      if (!answered) {
+      if (!settled) {
+        settled = true;
         resolve("");
       }
     });

@@ -2,7 +2,9 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { ApiClient, MAX_RATE_LIMIT_RETRIES, MAX_RETRY_SLEEP_MS, describeNonJson, retryDelayMs } from "../src/client.js";
-import { CliError, EXIT_AUTH, EXIT_CONFLICT, EXIT_RUNTIME, EXIT_VALIDATION, exitCodeForStatus } from "../src/errors.js";
+import { CliError, EXIT_AUTH, EXIT_CONFLICT, EXIT_RUNTIME, EXIT_VALIDATION, errorToJson, exitCodeForStatus } from "../src/errors.js";
+import { withOutputSinks } from "../src/output.js";
+import { CaptureStream } from "./helpers/run-cli.js";
 import { VERSION } from "../src/version.js";
 import { startFakeServer, type FakeServer } from "./helpers/fake-server.js";
 
@@ -178,14 +180,24 @@ describe("redirects", () => {
   it("never follows a redirect, so the token cannot travel on", async () => {
     const target = await serve((_req, res) => json(res, 200, { reached: true }));
     const origin = await serve((_req, res) => {
-      res.writeHead(302, { location: `${target.url}/stolen` });
+      res.writeHead(302, { location: `${target.url}/stolen?secret=1#frag` });
       res.end();
     });
     const err = await failure(new ApiClient(origin.url, "tok_example123").request("GET", "/api/me"));
     expect(err.exitCode).toBe(EXIT_RUNTIME);
-    expect(err.message).toMatch(/redirect/i);
+    expect(err.retryable).toBe(false);
+    expect(err.message).toMatch(/redirect \(HTTP 302 to http:\/\/127\.0\.0\.1:\d+\/stolen\)/i);
+    expect(err.message).not.toContain("secret=1");
     expect(err.payload).toMatchObject({ error: "redirect_refused" });
     expect(target.seen).toHaveLength(0);
+  });
+
+  it("also recognizes a redirect rejection thrown by a custom fetch implementation", async () => {
+    const fetchFn: typeof fetch = () => Promise.reject(new TypeError("fetch failed", { cause: new Error("unexpected redirect") }));
+    const err = await failure(new ApiClient("http://127.0.0.1:1", "tok_example123", { fetchFn }).request("GET", "/api/me"));
+    expect(err.exitCode).toBe(EXIT_RUNTIME);
+    expect(err.retryable).toBe(false);
+    expect(err.payload).toMatchObject({ error: "redirect_refused" });
   });
 });
 
@@ -281,6 +293,36 @@ describe("rate limits", () => {
     expect(body).toEqual({ ok: true });
     expect(calls).toBe(2);
   });
+
+  it("maps an abort during a 429 retry sleep to CliError", async () => {
+    const controller = new AbortController();
+    const { url } = await serve((_req, res) => json(res, 429, { error: "too_many_attempts" }, { "retry-after": "1" }));
+    const client = new ApiClient(url, "tok_example123", {
+      sleepFn: (_ms, signal) => {
+        controller.abort();
+        return Promise.reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError", code: "ABORT_ERR", signal }));
+      },
+    });
+    const err = await failure(client.request("GET", "/api/me", { signal: controller.signal }));
+    expect(err.exitCode).toBe(EXIT_RUNTIME);
+    expect(err.message).toContain("was aborted");
+  });
+
+  it("avoids retry-wait stutter and mirrors Retry-After into JSON payload and retryAfter", async () => {
+    const { url } = await serve((_req, res) =>
+      json(res, 429, { error: "rate_limited", message: "Too many requests. Retry in 42s." }, { "retry-after": "42" }),
+    );
+    const err = await failure(new ApiClient(url, "tok_example123").request("GET", "/api/me"));
+    expect(err.retryable).toBe(true);
+    expect(err.retryAfter).toBe(42);
+    expect(err.message).toBe("HTTP 429 (rate_limited): Too many requests. Retry in 42s.");
+    expect(err.payload).toMatchObject({ error: "rate_limited", retry_after: 42 });
+
+    const { url: bodyOnlyUrl } = await serve((_req, res) => json(res, 429, { error: "rate_limited", message: "Slow down.", retry_after: 15 }));
+    const bodyOnlyErr = await failure(new ApiClient(bodyOnlyUrl, "tok_example123").request("GET", "/api/me"));
+    expect(bodyOnlyErr.retryAfter).toBe(15);
+    expect(bodyOnlyErr.message).toBe("HTTP 429 (rate_limited): Slow down. Try again in 15 s.");
+  });
 });
 
 describe("response handling", () => {
@@ -335,6 +377,90 @@ describe("response handling", () => {
     });
     const { body: parsed } = await new ApiClient(url, "tok_example123", { maxResponseBytes: Buffer.byteLength(body) }).request("GET", "/x");
     expect(parsed).toEqual({ a: 1 });
+  });
+
+  it("rejects an empty 200/201/202 body and invalid UTF-8 bytes on 2xx", async () => {
+    for (const status of [200, 201, 202]) {
+      const { url } = await serve((_req, res) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end();
+      });
+      const err = await failure(new ApiClient(url, "tok_example123").request("GET", "/x"));
+      expect(err.exitCode).toBe(EXIT_RUNTIME);
+      expect(err.message).toContain("Expected a JSON object");
+      expect(err.message).toContain("an application/json body");
+    }
+
+    const { url: badUtf8Url } = await serve((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(Buffer.from([0x7b, 0x22, 0x61, 0x22, 0x3a, 0x22, 0xff, 0xfe, 0x22, 0x7d]));
+    });
+    const badUtf8Err = await failure(new ApiClient(badUtf8Url, "tok_example123").request("GET", "/x"));
+    expect(badUtf8Err.exitCode).toBe(EXIT_RUNTIME);
+    expect(badUtf8Err.message).toContain("invalid UTF-8 bytes");
+  });
+
+  it("preserves HTTP status, exit code, and Retry-After when a non-2xx error body fails to read", async () => {
+    const oversizedAuth: typeof fetch = () =>
+      Promise.resolve(new Response("x".repeat(500), { status: 401, headers: { "content-length": "500" } }));
+    const authErr = await failure(
+      new ApiClient("http://127.0.0.1:1", "tok_example123", { maxResponseBytes: 100, fetchFn: oversizedAuth }).request("GET", "/api/me"),
+    );
+    expect(authErr.exitCode).toBe(EXIT_AUTH);
+    expect(authErr.message).toContain("HTTP 401");
+
+    const brokenStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.error(new Error("socket reset"));
+      },
+    });
+    const broken429: typeof fetch = () => Promise.resolve(new Response(brokenStream, { status: 429, headers: { "retry-after": "30" } }));
+    const rateErr = await failure(
+      new ApiClient("http://127.0.0.1:1", "tok_example123", { fetchFn: broken429 }).request("GET", "/api/me"),
+    );
+    expect(rateErr.exitCode).toBe(EXIT_RUNTIME);
+    expect(rateErr.retryable).toBe(true);
+    expect(rateErr.retryAfter).toBe(30);
+    expect(rateErr.message).toContain("HTTP 429");
+    expect(rateErr.message).toContain("Try again in 30 s.");
+  });
+
+  it("falls back cleanly on empty error codes and avoids bare human error stutter", async () => {
+    const { url: emptyCodeUrl } = await serve((_req, res) => json(res, 500, { error: "", message: "boom" }));
+    const emptyCodeErr = await failure(new ApiClient(emptyCodeUrl, "tok_example123").request("GET", "/x"));
+    expect(emptyCodeErr.message).toBe("HTTP 500 (http_500): boom");
+    expect(errorToJson(emptyCodeErr)["error"]).toBe("cli_error");
+
+    const { url: bareHumanUrl } = await serve((_req, res) => json(res, 404, { error: "Not found" }));
+    const bareHumanErr = await failure(new ApiClient(bareHumanUrl, "tok_example123").request("GET", "/x"));
+    expect(bareHumanErr.message).toBe("HTTP 404: Not found");
+  });
+
+  it("warns once on stderr when a server advertises a newer CLI min-version header or when sending a token over cleartext HTTP", async () => {
+    const stdout = new CaptureStream();
+    const stderr = new CaptureStream();
+    const fetchFn: typeof fetch = () =>
+      Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json", "x-cli-min-version": "99" } }));
+    const client = new ApiClient("http://eval.example.com", "tok_example123", { fetchFn });
+    await withOutputSinks({ stdout, stderr }, async () => {
+      await client.request("GET", "/api/me");
+      await client.request("GET", "/api/me");
+    });
+    expect(client.requiredProtocolVersion).toBe(99);
+    expect(stderr.text().match(/unencrypted HTTP/g)).toHaveLength(1);
+    expect(stderr.text().match(/CLI protocol v99/g)).toHaveLength(1);
+  });
+
+  it("marks TLS failures non-retryable and transient socket failures retryable", async () => {
+    const tlsFetch: typeof fetch = () =>
+      Promise.reject(new TypeError("fetch failed", { cause: Object.assign(new Error("self signed"), { code: "DEPTH_ZERO_SELF_SIGNED_CERT" }) }));
+    const tlsErr = await failure(new ApiClient("https://eval.example.com", "tok_example123", { fetchFn: tlsFetch }).request("GET", "/x"));
+    expect(tlsErr.retryable).toBe(false);
+
+    const netFetch: typeof fetch = () =>
+      Promise.reject(new TypeError("fetch failed", { cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }) }));
+    const netErr = await failure(new ApiClient("https://eval.example.com", "tok_example123", { fetchFn: netFetch }).request("GET", "/x"));
+    expect(netErr.retryable).toBe(true);
   });
 
   it("answers an empty 2xx body with an empty object", async () => {
