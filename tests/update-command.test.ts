@@ -31,6 +31,7 @@ import { EMAIL, PASSWORD, startFakeServer, type FakeServer } from "./helpers/fak
 import { CaptureStream, Sandbox, signIn } from "./helpers/run-cli.js";
 
 const posix = process.platform !== "win32";
+const TEST_PATH = posix ? "/usr/bin" : "C:\\Windows\\System32";
 const FAKE_BUILT_MODULE = "/opt/evalctl-runtime/dist/self-update/run.js";
 
 class MockSpawnChild extends EventEmitter implements SpawnChildLike {
@@ -49,6 +50,7 @@ interface UpdateFixture {
   readonly binPath: string;
   readonly pkgDir: string;
   readonly entryPath: string;
+  readonly execPath: string;
   readonly homeDir: string;
   readonly stateDir: string;
   readonly statePath: string;
@@ -56,23 +58,30 @@ interface UpdateFixture {
 
 function createNpmGlobalFixture(root: string, version = "0.1.5"): UpdateFixture {
   const prefix = join(root, "prefix");
-  const binDir = join(prefix, "bin");
-  const pkgDir = join(prefix, "lib", "node_modules", "evalctl");
+  const pkgDir = posix
+    ? join(prefix, "lib", "node_modules", "evalctl")
+    : join(prefix, "node_modules", "evalctl");
   const distDir = join(pkgDir, "dist");
   const entryPath = join(distDir, "index.js");
-  const binPath = join(binDir, "evalctl");
+  const binPath = posix ? join(prefix, "bin", "evalctl") : join(prefix, "evalctl.cmd");
+  const nodeDir = join(root, "node");
+  const execPath = join(nodeDir, posix ? "node" : "node.exe");
+  const bundledNpmCli = join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js");
   const homeDir = join(root, "home");
   const stateDir = join(root, "state");
 
-  mkdirSync(binDir, { recursive: true });
   mkdirSync(distDir, { recursive: true });
   mkdirSync(homeDir, { recursive: true });
+  mkdirSync(join(nodeDir, "node_modules", "npm", "bin"), { recursive: true });
+  writeFileSync(execPath, "");
+  writeFileSync(bundledNpmCli, "");
   writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "evalctl", version }));
   writeFileSync(entryPath, "#!/usr/bin/env node\nconsole.log('old');\n");
   if (posix) {
+    mkdirSync(join(prefix, "bin"), { recursive: true });
     symlinkSync(entryPath, binPath);
   } else {
-    writeFileSync(binPath, "#!/usr/bin/env node\n");
+    writeFileSync(binPath, "@echo off\r\n");
   }
 
   return {
@@ -81,6 +90,7 @@ function createNpmGlobalFixture(root: string, version = "0.1.5"): UpdateFixture 
     binPath,
     pkgDir,
     entryPath,
+    execPath,
     homeDir,
     stateDir,
     statePath: resolveUpdateStatePath(stateDir),
@@ -113,16 +123,22 @@ function makeSelfUpdateOverrides(
   overrides: Partial<SelfUpdateRuntime> = {},
 ): Partial<SelfUpdateRuntime> {
   return {
-    argv: [process.execPath, fixture.binPath],
-    execPath: process.execPath,
+    argv: [fixture.execPath, fixture.binPath],
+    execPath: fixture.execPath,
     execArgv: [],
-    platform: "linux",
+    platform: process.platform,
     homeDirectory: fixture.homeDir,
     stateDir: fixture.stateDir,
     now: () => new Date("2026-12-06T12:00:00Z"),
     modulePath: FAKE_BUILT_MODULE,
     currentVersion: "0.1.5",
     readNpmrc: () => undefined,
+    ...(posix
+      ? {}
+      : {
+          realpath: (target: string) =>
+            target === fixture.binPath ? realpathSync(fixture.entryPath) : realpathSync(target),
+        }),
     ...overrides,
   };
 }
@@ -269,8 +285,8 @@ describe("self-update --check and --dry-run", () => {
     const fetchCounter = { count: 0 };
 
     const plain = await runWithCapture(["self-update", "--check"], {
-      env: { PATH: "/usr/bin" },
-      platform: "linux",
+      env: { PATH: TEST_PATH },
+      platform: process.platform,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         fetchImpl: jsonFetch("0.1.5", fetchCounter),
         spawnImpl: () => {
@@ -297,8 +313,8 @@ describe("self-update --check and --dry-run", () => {
     expect(existsSync(fixture.statePath)).toBe(false);
 
     const json = await runWithCapture(["self-update", "--check", "--json"], {
-      env: { PATH: "/usr/bin" },
-      platform: "linux",
+      env: { PATH: TEST_PATH },
+      platform: process.platform,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         fetchImpl: jsonFetch("0.1.5"),
       }),
@@ -333,8 +349,8 @@ describe("self-update --check and --dry-run", () => {
     const fetchCounter = { count: 0 };
 
     const checkPlain = await runWithCapture(["self-update", "--check"], {
-      env: { PATH: "/usr/bin" },
-      platform: "linux",
+      env: { PATH: TEST_PATH },
+      platform: process.platform,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         fetchImpl: jsonFetch("0.2.0", fetchCounter),
         spawnImpl: () => {
@@ -354,8 +370,8 @@ describe("self-update --check and --dry-run", () => {
     expect(existsSync(fixture.statePath)).toBe(false);
 
     const dryRunJson = await runWithCapture(["self-update", "--dry-run", "--json"], {
-      env: { PATH: "/usr/bin" },
-      platform: "linux",
+      env: { PATH: TEST_PATH },
+      platform: process.platform,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         fetchImpl: jsonFetch("0.2.0"),
         spawnImpl: () => {
@@ -383,8 +399,8 @@ describe("self-update --check and --dry-run", () => {
 
   it("returns exit 1 on offline error and invalid registry URL, emitting valid JSON when --json is set", async () => {
     const offlinePlain = await runWithCapture(["self-update", "--check"], {
-      env: { PATH: "/usr/bin" },
-      platform: "linux",
+      env: { PATH: TEST_PATH },
+      platform: process.platform,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         fetchImpl: offlineFetch("connection timed out"),
       }),
@@ -396,8 +412,8 @@ describe("self-update --check and --dry-run", () => {
     expect(offlinePlain.stdout).toContain("Manual: npm install -g evalctl@latest");
 
     const offlineJson = await runWithCapture(["self-update", "--check", "--json"], {
-      env: { PATH: "/usr/bin" },
-      platform: "linux",
+      env: { PATH: TEST_PATH },
+      platform: process.platform,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         fetchImpl: offlineFetch("connection timed out"),
       }),
@@ -415,8 +431,8 @@ describe("self-update --check and --dry-run", () => {
 
     const fetchCounter = { count: 0 };
     const badRegistryPlain = await runWithCapture(["self-update", "--check"], {
-      env: { PATH: "/usr/bin", EVALCTL_NPM_REGISTRY: "http://mirror.example.org" },
-      platform: "linux",
+      env: { PATH: TEST_PATH, EVALCTL_NPM_REGISTRY: "http://mirror.example.org" },
+      platform: process.platform,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         fetchImpl: jsonFetch("0.2.0", fetchCounter),
       }),
@@ -427,8 +443,8 @@ describe("self-update --check and --dry-run", () => {
     expect(badRegistryPlain.stdout).toContain("Manual: npm install -g evalctl@latest");
 
     const badRegistryJson = await runWithCapture(["self-update", "--check", "--json"], {
-      env: { PATH: "/usr/bin", EVALCTL_NPM_REGISTRY: "http://mirror.example.org" },
-      platform: "linux",
+      env: { PATH: TEST_PATH, EVALCTL_NPM_REGISTRY: "http://mirror.example.org" },
+      platform: process.platform,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         fetchImpl: jsonFetch("0.2.0", fetchCounter),
       }),
@@ -446,8 +462,8 @@ describe("self-update --check and --dry-run", () => {
 
   it("handles local checkout cleanly in --check and plain self-update", async () => {
     const localCheck = await runWithCapture(["self-update", "--check", "--json"], {
-      env: { PATH: "/usr/bin" },
-      platform: "linux",
+      env: { PATH: TEST_PATH },
+      platform: process.platform,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         modulePath: "/opt/repo/src/self-update/run.ts",
         fetchImpl: jsonFetch("0.2.0"),
@@ -467,8 +483,8 @@ describe("self-update --check and --dry-run", () => {
 
     let spawnCalls = 0;
     const localUpdate = await runWithCapture(["self-update"], {
-      env: { PATH: "/usr/bin" },
-      platform: "linux",
+      env: { PATH: TEST_PATH },
+      platform: process.platform,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         modulePath: "/opt/repo/src/self-update/run.ts",
         fetchImpl: jsonFetch("0.2.0"),
@@ -499,8 +515,8 @@ describe("self-update --check and --dry-run", () => {
 
   it("returns exit 1 on HTTP 500 or invalid JSON from registry", async () => {
     const httpErr = await runWithCapture(["self-update", "--check", "--json"], {
-      env: { PATH: "/usr/bin" },
-      platform: "linux",
+      env: { PATH: TEST_PATH },
+      platform: process.platform,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         fetchImpl: async () => new Response("server error", { status: 500 }),
       }),
@@ -514,8 +530,8 @@ describe("self-update --check and --dry-run", () => {
     });
 
     const invalidVersion = await runWithCapture(["self-update", "--check", "--json"], {
-      env: { PATH: "/usr/bin" },
-      platform: "linux",
+      env: { PATH: TEST_PATH },
+      platform: process.platform,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         fetchImpl: async () => new Response(JSON.stringify({ latest: "0.2.0-beta.1" }), { status: 200 }),
       }),
@@ -532,6 +548,7 @@ describe("self-update --check and --dry-run", () => {
       env: { PATH: "/usr/bin" },
       platform: "linux",
       selfUpdate: makeSelfUpdateOverrides(fixture, {
+        platform: "linux",
         argv: [process.execPath, "/var/tmp/_npx/abc/node_modules/.bin/evalctl"],
         realpath: () => "/var/tmp/_npx/abc/node_modules/evalctl/dist/index.js",
         readManifest: () => ({ name: "evalctl", version: "0.1.5" }),
@@ -546,10 +563,10 @@ describe("self-update --check and --dry-run", () => {
     });
 
     const unknownRes = await runWithCapture(["self-update", "--json"], {
-      env: { PATH: "/usr/bin" },
-      platform: "linux",
+      env: { PATH: TEST_PATH },
+      platform: process.platform,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
-        argv: [process.execPath, ""],
+        argv: [fixture.execPath, ""],
         fetchImpl: jsonFetch("0.2.0"),
       }),
     });
@@ -564,6 +581,7 @@ describe("self-update --check and --dry-run", () => {
       env: { PATH: "/usr/bin", EVALCTL_NPM_REGISTRY: "https://mirror.example.org" },
       platform: "linux",
       selfUpdate: makeSelfUpdateOverrides(fixture, {
+        platform: "linux",
         argv: [process.execPath, "/opt/home/.volta/tools/image/packages/evalctl/bin/evalctl"],
         realpath: () => "/opt/home/.volta/tools/image/packages/evalctl/lib/node_modules/evalctl/dist/index.js",
         readManifest: (dir) =>
@@ -583,8 +601,8 @@ describe("self-update --check and --dry-run", () => {
     });
 
     const manualOverridesOff = await runWithCapture(["self-update", "--json"], {
-      env: { PATH: "/usr/bin", EVALCTL_AUTO_UPDATE: "off" },
-      platform: "linux",
+      env: { PATH: TEST_PATH, EVALCTL_AUTO_UPDATE: "off" },
+      platform: process.platform,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         fetchImpl: jsonFetch("0.2.0"),
         spawnImpl: () => {
@@ -607,8 +625,8 @@ describe("self-update install execution", () => {
   it("installs newer release with a single fetch and exits 0 (and keeps --json stdout clean)", async () => {
     const fetchCounter = { count: 0 };
     const plain = await runWithCapture(["self-update"], {
-      env: { PATH: "/usr/bin" },
-      platform: "linux",
+      env: { PATH: TEST_PATH },
+      platform: process.platform,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         fetchImpl: jsonFetch("0.2.0", fetchCounter),
         spawnImpl: () => {
@@ -630,8 +648,8 @@ describe("self-update install execution", () => {
     writeFileSync(join(fixture.pkgDir, "package.json"), JSON.stringify({ name: "evalctl", version: "0.1.5" }));
     const fetchJsonCounter = { count: 0 };
     const jsonRes = await runWithCapture(["self-update", "--json"], {
-      env: { PATH: "/usr/bin" },
-      platform: "linux",
+      env: { PATH: TEST_PATH },
+      platform: process.platform,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         fetchImpl: jsonFetch("0.2.0", fetchJsonCounter),
         spawnImpl: () => {
@@ -658,8 +676,8 @@ describe("self-update install execution", () => {
 
   it("exits 1 when installer fails, while keeping --json clean on stdout and empty on stderr", async () => {
     const plainFail = await runWithCapture(["self-update"], {
-      env: { PATH: "/usr/bin" },
-      platform: "linux",
+      env: { PATH: TEST_PATH },
+      platform: process.platform,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         fetchImpl: jsonFetch("0.2.0"),
         spawnImpl: () => {
@@ -679,8 +697,8 @@ describe("self-update install execution", () => {
     expect(plainFail.stdout).toContain("Manual: npm install -g evalctl@0.2.0");
 
     const jsonFail = await runWithCapture(["self-update", "--json"], {
-      env: { PATH: "/usr/bin" },
-      platform: "linux",
+      env: { PATH: TEST_PATH },
+      platform: process.platform,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         fetchImpl: jsonFetch("0.2.0"),
         spawnImpl: () => {
@@ -706,8 +724,8 @@ describe("self-update install execution", () => {
     let spawnCalls = 0;
 
     const plainRo = await runWithCapture(["self-update"], {
-      env: { PATH: "/usr/bin" },
-      platform: "linux",
+      env: { PATH: TEST_PATH },
+      platform: process.platform,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         isWritable: () => false,
         fetchImpl: jsonFetch("0.2.0"),
@@ -727,8 +745,8 @@ describe("self-update install execution", () => {
     expect(existsSync(fixture.statePath)).toBe(false);
 
     const jsonRo = await runWithCapture(["self-update", "--json"], {
-      env: { PATH: "/usr/bin" },
-      platform: "linux",
+      env: { PATH: TEST_PATH },
+      platform: process.platform,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         isWritable: () => false,
         fetchImpl: jsonFetch("0.2.0"),
@@ -764,8 +782,8 @@ describe("pre-command auto-update hook in runCli", () => {
   it("defaults autoUpdate to false when not opted in", async () => {
     const fetchCounter = { count: 0 };
     const res = await runWithCapture(["doctor", "--json"], {
-      env: { PATH: "/usr/bin", EVALCTL_CONFIG: sandbox.configPath },
-      platform: "linux",
+      env: { PATH: TEST_PATH, EVALCTL_CONFIG: sandbox.configPath },
+      platform: process.platform,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         fetchImpl: jsonFetch("0.2.0", fetchCounter),
       }),
@@ -781,11 +799,11 @@ describe("pre-command auto-update hook in runCli", () => {
     let capturedReexec: ReexecRequest | undefined;
 
     const res = await runWithCapture(["whoami", "--json"], {
-      env: { PATH: "/usr/bin", EVALCTL_CONFIG: sandbox.configPath },
-      platform: "linux",
+      env: { PATH: TEST_PATH, EVALCTL_CONFIG: sandbox.configPath },
+      platform: process.platform,
       autoUpdate: true,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
-        argv: [process.execPath, fixture.binPath, "whoami", "--json"],
+        argv: [fixture.execPath, fixture.binPath, "whoami", "--json"],
         fetchImpl: jsonFetch("0.2.0"),
         spawnImpl: () => {
           writeFileSync(join(fixture.pkgDir, "package.json"), JSON.stringify({ name: "evalctl", version: "0.2.0" }));
@@ -815,20 +833,21 @@ describe("pre-command auto-update hook in runCli", () => {
     let defaultArgvReexec: ReexecRequest | undefined;
     const processBin = process.argv[1] ?? "";
     const defaultArgvRes = await runWithCapture(["runs", "--limit", "5"], {
-      env: { PATH: "/usr/bin", EVALCTL_CONFIG: sandbox.configPath, EVALCTL_UPDATE_INTERVAL_MINUTES: "0" },
-      platform: "linux",
+      env: { PATH: TEST_PATH, EVALCTL_CONFIG: sandbox.configPath, EVALCTL_UPDATE_INTERVAL_MINUTES: "0" },
+      platform: process.platform,
       autoUpdate: true,
       selfUpdate: {
-        execPath: process.execPath,
+        execPath: fixture.execPath,
         execArgv: [],
+        platform: process.platform,
         homeDirectory: fixture.homeDir,
         stateDir: fixture.stateDir,
         now: () => new Date("2026-12-06T12:00:00Z"),
         modulePath: FAKE_BUILT_MODULE,
         currentVersion: "0.1.5",
         readNpmrc: () => undefined,
-        realpath: (p) => (p === processBin ? fixture.entryPath : realpathSync(p)),
-        exists: (p) => p === join(fixture.prefix, "bin", "evalctl") || existsSync(p),
+        realpath: (p) => (p === processBin ? realpathSync(fixture.entryPath) : realpathSync(p)),
+        exists: (p) => p === fixture.binPath || existsSync(p),
         isWritable: () => true,
         fetchImpl: jsonFetch("0.2.0"),
         spawnImpl: () => {
@@ -853,7 +872,7 @@ describe("pre-command auto-update hook in runCli", () => {
     let spawnCalls = 0;
 
     const commonOverrides = {
-      platform: "linux" as const,
+      platform: process.platform,
       autoUpdate: true,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         fetchImpl: jsonFetch("0.2.0", fetchCounter),
@@ -865,31 +884,44 @@ describe("pre-command auto-update hook in runCli", () => {
     };
 
     const cases: Array<readonly [string[], Record<string, string>]> = [
-      [["--version"], { PATH: "/usr/bin", EVALCTL_CONFIG: sandbox.configPath }],
-      [["--help"], { PATH: "/usr/bin", EVALCTL_CONFIG: sandbox.configPath }],
-      [["help", "doctor"], { PATH: "/usr/bin", EVALCTL_CONFIG: sandbox.configPath }],
-      [["whoami", "--dry-run"], { PATH: "/usr/bin", EVALCTL_CONFIG: sandbox.configPath }],
-      [["login", "--dry-run", "--server", fake.url], { PATH: "/usr/bin", EVALCTL_CONFIG: sandbox.configPath }],
-      [["logout", "--local"], { PATH: "/usr/bin", EVALCTL_CONFIG: sandbox.configPath }],
-      [["tokens", "revoke", "missing-id"], { PATH: "/usr/bin", EVALCTL_CONFIG: sandbox.configPath }],
-      [["tokens", "revoke-all", "--yes"], { PATH: "/usr/bin", EVALCTL_CONFIG: sandbox.configPath }],
-      [["whoami"], { PATH: "/usr/bin", EVALCTL_CONFIG: sandbox.configPath, CI: "1" }],
-      [["whoami"], { PATH: "/usr/bin", EVALCTL_CONFIG: sandbox.configPath, GITHUB_ACTIONS: "true" }],
-      [["whoami"], { PATH: "/usr/bin", EVALCTL_CONFIG: sandbox.configPath, NO_UPDATE_NOTIFIER: "1" }],
-      [["whoami"], { PATH: "/usr/bin", EVALCTL_CONFIG: sandbox.configPath, EVALCTL_AUTO_UPDATE: "off" }],
-      [["whoami"], { PATH: "/usr/bin", EVALCTL_CONFIG: sandbox.configPath, [REEXEC_MARKER_ENV]: "1" }],
+      [["--version"], { PATH: TEST_PATH, EVALCTL_CONFIG: sandbox.configPath }],
+      [["--help"], { PATH: TEST_PATH, EVALCTL_CONFIG: sandbox.configPath }],
+      [["help", "doctor"], { PATH: TEST_PATH, EVALCTL_CONFIG: sandbox.configPath }],
+      [["whoami", "--dry-run"], { PATH: TEST_PATH, EVALCTL_CONFIG: sandbox.configPath }],
+      [["login", "--dry-run", "--server", fake.url], { PATH: TEST_PATH, EVALCTL_CONFIG: sandbox.configPath }],
+      [["whoami"], { PATH: TEST_PATH, EVALCTL_CONFIG: sandbox.configPath, CI: "1" }],
+      [["whoami"], { PATH: TEST_PATH, EVALCTL_CONFIG: sandbox.configPath, GITHUB_ACTIONS: "true" }],
+      [["whoami"], { PATH: TEST_PATH, EVALCTL_CONFIG: sandbox.configPath, NO_UPDATE_NOTIFIER: "1" }],
+      [["whoami"], { PATH: TEST_PATH, EVALCTL_CONFIG: sandbox.configPath, EVALCTL_AUTO_UPDATE: "off" }],
+      [["whoami"], { PATH: TEST_PATH, EVALCTL_CONFIG: sandbox.configPath, [REEXEC_MARKER_ENV]: "1" }],
+      [["logout", "--local"], { PATH: TEST_PATH, EVALCTL_CONFIG: sandbox.configPath }],
     ];
 
     for (const [argv, env] of cases) {
-      await runWithCapture(argv, { ...commonOverrides, env });
+      const res = await runWithCapture(argv, { ...commonOverrides, env });
+      expect(res.code, argv.join(" ")).toBe(0);
     }
+
+    // Re-authenticate so tokens revoke / revoke-all run against live tokens and assert exit 0.
+    await signIn(fake, sandbox);
+    const revokeRes = await runWithCapture(["tokens", "revoke", "tid1"], {
+      ...commonOverrides,
+      env: { PATH: TEST_PATH, EVALCTL_CONFIG: sandbox.configPath },
+    });
+    expect(revokeRes.code).toBe(0);
+
+    const revokeAllRes = await runWithCapture(["tokens", "revoke-all", "--yes"], {
+      ...commonOverrides,
+      env: { PATH: TEST_PATH, EVALCTL_CONFIG: sandbox.configPath },
+    });
+    expect(revokeAllRes.code).toBe(0);
 
     const stdin = new PassThrough();
     stdin.end(`${PASSWORD}\n`);
     const loginRes = await runWithCapture(["login", "--server", fake.url, "--email", EMAIL, "--password-stdin"], {
       ...commonOverrides,
       stdin: stdin as InputStream,
-      env: { PATH: "/usr/bin", EVALCTL_CONFIG: sandbox.configPath },
+      env: { PATH: TEST_PATH, EVALCTL_CONFIG: sandbox.configPath },
     });
     expect(loginRes.code).toBe(0);
 
@@ -899,7 +931,7 @@ describe("pre-command auto-update hook in runCli", () => {
     // self-update itself must skip the pre-command hook so only the command's own single fetch runs.
     const selfUpdateRes = await runWithCapture(["self-update", "--check", "--json"], {
       ...commonOverrides,
-      env: { PATH: "/usr/bin", EVALCTL_CONFIG: sandbox.configPath },
+      env: { PATH: TEST_PATH, EVALCTL_CONFIG: sandbox.configPath },
     });
     expect(selfUpdateRes.code).toBe(0);
     expect(fetchCounter.count).toBe(1);
@@ -908,8 +940,8 @@ describe("pre-command auto-update hook in runCli", () => {
 
   it("keeps doctor --json stdout pure JSON while routing auto-update notices to stderr", async () => {
     const readOnlyDoctor = await runWithCapture(["doctor", "--json"], {
-      env: { PATH: "/usr/bin", EVALCTL_CONFIG: sandbox.configPath },
-      platform: "linux",
+      env: { PATH: TEST_PATH, EVALCTL_CONFIG: sandbox.configPath },
+      platform: process.platform,
       autoUpdate: true,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         isWritable: () => false,
@@ -924,8 +956,8 @@ describe("pre-command auto-update hook in runCli", () => {
 
     // Also verify fallback-to-current execution after successful install + reexec error keeps stdout pure JSON.
     const reexecFallbackDoctor = await runWithCapture(["doctor", "--json"], {
-      env: { PATH: "/usr/bin", EVALCTL_CONFIG: sandbox.configPath, EVALCTL_UPDATE_INTERVAL_MINUTES: "0" },
-      platform: "linux",
+      env: { PATH: TEST_PATH, EVALCTL_CONFIG: sandbox.configPath, EVALCTL_UPDATE_INTERVAL_MINUTES: "0" },
+      platform: process.platform,
       autoUpdate: true,
       selfUpdate: makeSelfUpdateOverrides(fixture, {
         fetchImpl: jsonFetch("0.2.0"),
