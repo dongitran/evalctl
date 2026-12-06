@@ -208,6 +208,107 @@ describe("run", () => {
     expect(fake.state.evalRequests.size).toBe(1);
     expect(fake.requests.some(({ method }) => method === "DELETE")).toBe(false);
   });
+
+  it("handles bare IDs missing a requested lane, sparse previews, blocked strings, malformed server IDs, and wait edge cases", async () => {
+    // Bare ID `beta` only exists in text lane; requesting --lane voice synthesizes `voice:beta` for server validation.
+    const wrongLane = await run(["run", "beta", "--lane", "voice", "--dry-run"], sandbox);
+    expect(wrongLane.code).toBe(2);
+    expect(fake.lastRequest("POST", PREVIEW)?.body).toMatchObject({ keys: ["voice:beta"] });
+
+    // Unknown bare ID passes through unchanged for server rejection.
+    const unknownBare = await run(["run", "nonexistent", "--dry-run"], sandbox);
+    expect(unknownBare.code).toBe(2);
+    expect(fake.lastRequest("POST", PREVIEW)?.body).toMatchObject({ keys: ["nonexistent"] });
+
+    // Sparse preview with missing estimated_s and string run_blocked / bundle_dispatch_not_configured.
+    fake.state.scripted.set(`POST ${PREVIEW}`, {
+      status: 200,
+      body: {
+        preview_id: "p1",
+        revision: "abcdef0123456789",
+        place: { community: "acme", channel: "evals" },
+        counts: { sparse: true },
+        parts: [{ lane: "text", twin: "Example Agent", mode: "single", ids: ["alpha"], hub: false, estimated_s: null }],
+        can_run: false,
+        run_blocked: "Maintenance window active.",
+      },
+    });
+    const sparseBlocked = await run(["run", "text:alpha", "--dry-run"], sandbox);
+    expect(sparseBlocked.code).toBe(3);
+    expect(sparseBlocked.stdout).toContain("estimated=unknown (sparse)");
+    expect(sparseBlocked.stdout).toContain("est=unknown");
+    expect(sparseBlocked.stderr).toContain("Maintenance window active.");
+
+    fake.state.scripted.set(`POST ${PREVIEW}`, {
+      status: 200,
+      body: {
+        preview_id: "p2",
+        revision: "abcdef0123456789",
+        place: { community: "acme", channel: "evals" },
+        counts: { sparse: false },
+        parts: [{ lane: "text", twin: "Example Agent", mode: "single", ids: ["alpha"], hub: false }],
+        can_run: false,
+        run_blocked: { error: "bundle_dispatch_not_configured", message: "Dispatch disabled." },
+      },
+    });
+    const noDispatch = await run(["run", "text:alpha", "--dry-run"], sandbox);
+    expect(noDispatch.code).toBe(1);
+    expect(noDispatch.stdout).toContain("estimated=unknown\n");
+    expect(noDispatch.stderr).toContain("bundle_dispatch_not_configured");
+
+    // Missing preview_id from server.
+    fake.state.scripted.set(`POST ${PREVIEW}`, {
+      status: 200,
+      body: { revision: "abcdef0123456789", parts: [], can_run: true },
+    });
+    const noPreviewId = await run(["run", "text:alpha", "--yes"], sandbox);
+    expect(noPreviewId.code).toBe(1);
+    expect(noPreviewId.stderr).toContain("missing the evaluation preview ID");
+    fake.state.scripted.clear();
+
+    // Malformed request ID from launch endpoint.
+    fake.state.scripted.set(`POST ${REQUESTS}`, { status: 202, body: { id: "not-hex-32" } });
+    const badReqId = await run(["run", "text:alpha", "--yes"], sandbox);
+    expect(badReqId.code).toBe(1);
+    expect(badReqId.stderr).toContain("missing a valid evaluation request ID");
+    fake.state.scripted.clear();
+
+    // Settled text-mode wait (passed and failed).
+    fake.state.outcome = "passed";
+    const waitTextPass = await run(["run", "text:alpha", "--yes", "--wait", "--poll-interval", "0.01", "--timeout", "2"], sandbox);
+    expect(waitTextPass.code).toBe(0);
+    expect(waitTextPass.stdout).toContain("Eval Request");
+    expect(waitTextPass.stdout).toContain("passed");
+
+    // Timeout under --json while a slow poll is in flight (hits pollDeadline abort + JSON timed_out output).
+    fake.state.settleAfterPolls = 100;
+    const slowFetch: typeof fetch = (input, init) => {
+      if (init?.method === "GET" && new URL(String(input)).pathname.startsWith(`${REQUESTS}/`)) {
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")), { once: true });
+        });
+      }
+      return fetch(input, init);
+    };
+    const waitJsonTimeout = await run(["run", "text:alpha", "--yes", "--wait", "--timeout", "0.05", "--json"], sandbox, {
+      clientOptions: { fetchFn: slowFetch },
+    });
+    expect(waitJsonTimeout.code).toBe(5);
+    expect(JSON.parse(waitJsonTimeout.stdout)).toMatchObject({ ok: false, timed_out: true, result: null });
+
+    // SIGINT under --json.
+    const sigintFetch: typeof fetch = (input, init) => {
+      if (init?.method === "GET" && new URL(String(input)).pathname.startsWith(`${REQUESTS}/`)) {
+        process.emit("SIGINT");
+      }
+      return fetch(input, init);
+    };
+    const waitJsonSigint = await run(["run", "text:alpha", "--yes", "--wait", "--json"], sandbox, {
+      clientOptions: { fetchFn: sigintFetch },
+    });
+    expect(waitJsonSigint.code).toBe(1);
+    expect(JSON.parse(waitJsonSigint.stdout)).toMatchObject({ ok: false, interrupted: true });
+  });
 });
 
 describe("runs and status", () => {
@@ -236,5 +337,44 @@ describe("runs and status", () => {
     const human = await run(["status", id], sandbox);
     expect(human.stdout).toContain("Eval Request");
     expect(human.stdout).toContain("VERDICT");
+  });
+
+  it("validates integer filters, prints empty run lists, rejects invalid status IDs, and renders parts-only or flat run views", async () => {
+    expect((await run(["runs", "--limit", "abc"], sandbox)).code).toBe(2);
+    expect((await run(["runs", "--offset", "1.5"], sandbox)).code).toBe(2);
+    expect((await run(["runs", "--limit", "9007199254740993"], sandbox)).code).toBe(2);
+
+    fake.state.runs.clear();
+    expect((await run(["runs"], sandbox)).stdout).toBe("No runs found.\n");
+
+    for (const badId of ["", "   ", ".", ".."]) {
+      const bad = await run(["status", badId], sandbox);
+      expect(bad.code).toBe(2);
+      expect(bad.stderr).toContain("Pass an evaluation request ID or run ID.");
+    }
+
+    const reqId = "0123456789abcdef0123456789abcdef";
+    fake.state.scripted.set(`GET ${REQUESTS}/${reqId}`, {
+      status: 200,
+      body: {
+        id: reqId,
+        revision: "abcdef01",
+        items: [],
+        parts: [{ lane: "voice", mode: "single", state: "submitted", detail: "queued" }],
+      },
+    });
+    const partsOnly = await run(["status", reqId], sandbox);
+    expect(partsOnly.code).toBe(0);
+    expect(partsOnly.stdout).toContain("LANE");
+    expect(partsOnly.stdout).toContain("submitted");
+
+    fake.state.scripted.set("GET /api/runs/flat-run", {
+      status: 200,
+      body: { id: "flat-run", lane: "text", status: "passed", title: "Flat", summary: { passed: 1, total: 1 } },
+    });
+    const flatRun = await run(["status", "flat-run"], sandbox);
+    expect(flatRun.code).toBe(0);
+    expect(flatRun.stdout).toContain("Run flat-run (text, status=passed)");
+    expect(flatRun.stdout).not.toContain("CASE_ID");
   });
 });

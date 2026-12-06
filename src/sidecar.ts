@@ -1,8 +1,8 @@
-import { lstatSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { ApiClient } from "./client.js";
 import { sameServerOrigin } from "./config.js";
-import { checkOutputPath, writeFileAtomic } from "./fsutil.js";
+import { checkOutputPath, O_NOFOLLOW_SAFE, writeFileAtomic } from "./fsutil.js";
 import { isObject, nonEmptyString, stringList, utcNowIso, type JsonObject } from "./util.js";
 
 export const SIDECAR_FILENAME = ".evalctl-state.json";
@@ -38,10 +38,15 @@ export function sidecarPath(dir: string): string {
 export function loadSidecar(dir: string): SidecarState {
   let data: unknown;
   try {
-    if (!lstatSync(sidecarPath(dir)).isFile()) {
-      return emptyState();
+    const fd = openSync(sidecarPath(dir), constants.O_RDONLY | O_NOFOLLOW_SAFE);
+    try {
+      if (!fstatSync(fd).isFile()) {
+        return emptyState();
+      }
+      data = JSON.parse(readFileSync(fd, "utf8").replace(/^\uFEFF/, ""));
+    } finally {
+      closeSync(fd);
     }
-    data = JSON.parse(readFileSync(sidecarPath(dir), "utf8").replace(/^\uFEFF/, ""));
   } catch {
     return emptyState();
   }

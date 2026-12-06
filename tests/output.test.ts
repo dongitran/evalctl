@@ -183,6 +183,19 @@ describe("printValidationIssues", () => {
     });
     expect(stderr.text()).toBe("");
   });
+
+  it("prints unacknowledged warnings that were not repeated in the warnings list", () => {
+    const { stderr, within } = capture();
+    within(() =>
+      printValidationIssues({
+        warnings: [{ code: "first-warn", message: "First." }],
+        unacked_warnings: [{ code: "extra-warn", field: "opening", message: "Needs ack." }],
+      }),
+    );
+    expect(stderr.text()).toBe(
+      ["[WARN] first-warn: First.", "[WARN-UNACKED] extra-warn (opening): Needs ack.", ""].join("\n"),
+    );
+  });
 });
 
 describe("writers", () => {

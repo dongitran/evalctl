@@ -371,6 +371,27 @@ describe("login", () => {
         chmodSync(folder, 0o700);
       }
     });
+
+    denied("still reports the save error if revoking the newly minted token also fails", async () => {
+      const folder = dirname(sandbox.configPath);
+      mkdirSync(folder, { mode: 0o500 });
+      fake.state.scripted.set("DELETE /api/tokens/current", { status: 500, body: { error: "server_error", message: "boom" } });
+      try {
+        const result = await signIn();
+        expect(result.code).toBe(1);
+        expect(result.stderr).toContain("Could not save config file");
+      } finally {
+        chmodSync(folder, 0o700);
+      }
+    });
+  });
+
+  it("exits 1 when the server login response omits a required field", async () => {
+    fake.state.scripted.set("POST /api/tokens", { status: 201, body: { token: "tok_example1_abc", email: EMAIL, scope: "read_write" } });
+    const result = await signIn();
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('Unexpected login response: "token_id" is missing.');
+    expect(sandbox.config()).toBeUndefined();
   });
 });
 
@@ -435,6 +456,13 @@ describe("logout", () => {
     expect(fake.lastRequest("DELETE", "/api/tokens/current")?.headers["authorization"]).toBe("Bearer tok_example_unknown");
     expect(fake.state.tokens.size).toBe(1);
     expect(saved()).toHaveProperty("token");
+
+    const envToken = savedToken();
+    const revokedText = await run(["logout"], sandbox, { env: { EVALCTL_TOKEN: envToken } });
+    expect(revokedText.code).toBe(0);
+    expect(revokedText.stdout).toBe("Logged out; server token revoked (local config left intact).\n");
+    expect(saved()).toHaveProperty("token", envToken);
+    expect(fake.state.tokens.size).toBe(0);
   });
 
   it("neither sends the saved token to another server nor clears the saved login for it", async () => {
@@ -703,6 +731,17 @@ describe("whoami", () => {
     expect(json["meta_error"]).toMatchObject({ error: "not_found" });
   });
 
+  it("displays trusted loopback identity and handles meta errors without a message", async () => {
+    await signedIn();
+    fake.state.scripted.set("GET /api/me", { status: 200, body: { auth: true, email: null, scope: null } });
+    fake.state.scripted.set("GET /api/scenarios/meta", { status: 503, body: {} });
+    const result = await run(["whoami"], sandbox);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("Email: (trusted loopback)");
+    expect(result.stdout).toContain("Scope: null");
+    expect(result.stdout).toContain("Authoring meta unavailable: unknown error");
+  });
+
   it("exits 3 without a token, in JSON too", async () => {
     const text = await run(["whoami", "--server", fake.url], sandbox);
     expect(text.code).toBe(3);
@@ -891,6 +930,23 @@ describe("doctor", () => {
     expect(result.stdout).toContain("[FAIL] meta: HTTP 503");
   });
 
+  it("handles trusted loopback auth and preserves an earlier failure when meta also fails", async () => {
+    await signedIn();
+    fake.state.scripted.set("GET /api/me", { status: 200, body: { auth: true, email: null } });
+    fake.state.metaStatus = 503;
+    const result = await run(["doctor", "--json"], sandbox, { nodeVersion: "20.11.0" });
+    expect(result.code).toBe(1);
+    const body = parse(result.stdout);
+    expect(body["ok"]).toBe(false);
+    expect(body["checks"]).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "node", ok: false }),
+        expect.objectContaining({ name: "auth", ok: true, detail: "email=(trusted loopback)" }),
+        expect.objectContaining({ name: "meta", ok: false }),
+      ]),
+    );
+  });
+
   it("exits 1 for an old Node, and says which one is needed", async () => {
     await signedIn();
     const result = await run(["doctor"], sandbox, { nodeVersion: "20.11.0" });
@@ -1006,6 +1062,14 @@ describe("twins", () => {
     await signedIn();
     fake.state.scripted.set("GET /api/scenarios/meta", { status: 200, body: { example_voices: ["Alpha"] } });
     expect(parse((await run(["twins", "--json"], sandbox)).stdout)).toMatchObject({ example_voices: ["Alpha"] });
+  });
+
+  it("reads a plain voices field directly when present", async () => {
+    await signedIn();
+    fake.state.scripted.set("GET /api/scenarios/meta", { status: 200, body: { voices: ["Soprano", "Tenor"], example_voices: ["Other"] } });
+    const json = parse((await run(["twins", "--json"], sandbox)).stdout);
+    expect(json["voices"]).toEqual(["Soprano", "Tenor"]);
+    expect(json).not.toHaveProperty("example_voices");
   });
 
   it("exits 3 without a login", async () => {

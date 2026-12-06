@@ -34,7 +34,7 @@ function requireId(value: unknown): string {
 }
 
 function scenarioPath(id: string): string {
-  return SCENARIOS + "/" + encodeURIComponent(id);
+  return `${SCENARIOS}/${encodeURIComponent(id)}`;
 }
 
 function summaryBody(ctx: CommandContext): JsonObject {
@@ -224,8 +224,8 @@ async function pull(ctx: CommandContext): Promise<number> {
   } else {
     const prefix = ctx.global.dryRun ? "Dry run: would pull" : "Pulled";
     out(`${prefix} ${id} (${displayText(result.scenario["origin"])}) -> ${path}`);
-    for (const target of result.screen_paths) {
-      out(`  screen ${target}`);
+    for (const screenPath of result.screen_paths) {
+      out(`  screen ${screenPath}`);
     }
     if (!ctx.global.dryRun && result.scenario["origin"] === "server") {
       out(`Rev ${displayText(result.scenario["current_rev"])}  ETag ${displayText(result.scenario["etag"])}`);
@@ -320,7 +320,7 @@ async function dryPush(
     printValidation(body);
     printHashImpactBanner(change.changes, change.notice);
     if (passed) {
-      out(`Dry run OK: would ${updateId === undefined ? "create" : "update " + updateId}.`);
+      out(`Dry run OK: would ${updateId === undefined ? "create" : `update ${updateId}`}.`);
     }
   }
   return passed ? EXIT_OK : EXIT_VALIDATION;

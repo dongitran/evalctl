@@ -90,6 +90,20 @@ it("replaces an existing regular file in one step, leaving no temporary file beh
   writeFileSync(path, "old\n");
   const result = await run(["export", "-o", path], sandbox);
   expect(result.code).toBe(0);
+  expect(result.stdout).toBe(`Exported 1 scenario(s) to ${path}.\n`);
   expect(readFileSync(path, "utf8")).toContain("- id: beta");
   expect(readdirSync(sandbox.dir).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+});
+
+it("prints a human summary for --dry-run -o and fails when exported YAML is missing", async () => {
+  const path = join(sandbox.dir, "dry.yaml");
+  const dry = await run(["export", "-o", path, "--dry-run"], sandbox);
+  expect(dry.code).toBe(0);
+  expect(dry.stdout).toBe(`Dry run: would export 1 scenario(s) to ${path}.\n`);
+  expect(existsSync(path)).toBe(false);
+
+  fake.state.scripted.set("GET /api/scenarios/export", { status: 200, body: { count: 1, ids: ["beta"] } });
+  const missing = await run(["export"], sandbox);
+  expect(missing.code).toBe(1);
+  expect(missing.stderr).toContain("missing the exported YAML");
 });

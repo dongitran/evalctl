@@ -54,7 +54,7 @@ export function splitCsvList(items: readonly string[] | undefined): string[] {
   const result: string[] = [];
   const seen = new Set<string>();
   for (const raw of items ?? []) {
-    for (const part of String(raw).split(",")) {
+    for (const part of raw.split(",")) {
       const value = part.trim();
       if (value !== "" && !seen.has(value)) {
         seen.add(value);
@@ -71,6 +71,8 @@ export function splitCsvList(items: readonly string[] | undefined): string[] {
 const CONTROL_ALL = /[\u0000-\u001f\u007f-\u009f]/g;
 // eslint-disable-next-line no-control-regex -- matching control characters is the whole point
 const CONTROL_KEEP_LAYOUT = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
+// eslint-disable-next-line no-control-regex -- matching control characters is the whole point
+const CONTROL_KEEP_LAYOUT_TEST = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
 
 /** One line of safe text: every control character, newlines included, becomes a space. */
 export function oneLine(value: string): string {
@@ -82,9 +84,18 @@ export function stripControls(value: string): string {
   return value.replace(CONTROL_KEEP_LAYOUT, "");
 }
 
+/** True when `value` contains any control character other than tab, LF or CR. */
+export function hasDisallowedControls(value: string): boolean {
+  return CONTROL_KEEP_LAYOUT_TEST.test(value);
+}
+
 export function truncate(value: string, max: number): string {
   const chars = Array.from(value);
   return chars.length <= max ? value : `${chars.slice(0, Math.max(0, max - 1)).join("")}\u2026`;
+}
+
+export function errorCode(err: unknown): string | undefined {
+  return typeof err === "object" && err !== null && "code" in err && typeof err.code === "string" ? err.code : undefined;
 }
 
 export function errorMessage(err: unknown): string {

@@ -104,13 +104,14 @@ async function waitForRequest(
 ): Promise<number> {
   const abort = new AbortController();
   const interrupt = (): void => abort.abort();
+  const isAborted = (): boolean => abort.signal.aborted;
   const deadline = performance.now() + timeout * 1000;
   let result: JsonObject | null = null;
   process.on("SIGINT", interrupt);
   try {
     for (;;) {
       const remaining = deadline - performance.now();
-      if (remaining <= 0 || abort.signal.aborted) {
+      if (remaining <= 0 || isAborted()) {
         break;
       }
       const pollDeadline = AbortSignal.timeout(Math.min(Math.ceil(remaining), MAX_TIMER_MS));
@@ -122,12 +123,12 @@ async function waitForRequest(
         if (pollDeadline.aborted && remaining <= MAX_TIMER_MS) {
           break;
         }
-        if (pollDeadline.aborted && !abort.signal.aborted) {
+        if (pollDeadline.aborted && !isAborted()) {
           continue;
         }
         throw err;
       }
-      if (abort.signal.aborted) {
+      if (isAborted()) {
         break;
       }
       const { settled, allPassed } = evalRequestSettled(result);
@@ -145,13 +146,13 @@ async function waitForRequest(
       }
     }
   } catch (err) {
-    if (!abort.signal.aborted) {
+    if (!isAborted()) {
       throw err;
     }
   } finally {
     process.removeListener("SIGINT", interrupt);
   }
-  if (abort.signal.aborted) {
+  if (isAborted()) {
     const message = `Interrupted while waiting for eval request ${id}${url}. The request continues running on the server.`;
     if (ctx.global.json) {
       emitJson({ ok: false, interrupted: true, message, preview, request, result });
@@ -278,10 +279,10 @@ async function status(ctx: CommandContext): Promise<number> {
   } else if (requestId) {
     printRequestView(body);
   } else {
-    const run = isObject(body["run"]) ? body["run"] : body;
-    const summary = asObject(run["summary"]);
-    out(`Run ${displayText(run["id"])} (${displayText(run["lane"])}, status=${displayText(run["status"])})`);
-    out(`Title ${displayText(run["title"])}  Cases ${displayText(summary["passed"] ?? 0)}/${displayText(summary["total"] ?? 0)} passed ` +
+    const runInfo = isObject(body["run"]) ? body["run"] : body;
+    const summary = asObject(runInfo["summary"]);
+    out(`Run ${displayText(runInfo["id"])} (${displayText(runInfo["lane"])}, status=${displayText(runInfo["status"])})`);
+    out(`Title ${displayText(runInfo["title"])}  Cases ${displayText(summary["passed"] ?? 0)}/${displayText(summary["total"] ?? 0)} passed ` +
       `(failed=${displayText(summary["failed"] ?? 0)}, incomplete=${displayText(summary["incomplete"] ?? 0)})`);
     const cases = asArray(body["cases"]).filter(isObject);
     if (cases.length > 0) {

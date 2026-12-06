@@ -2,7 +2,7 @@ import { closeSync, constants, fstatSync, openSync, readFileSync, type Stats } f
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { CliError, EXIT_AUTH, EXIT_RUNTIME, EXIT_VALIDATION } from "./errors.js";
-import { tryLstat, writeFileAtomic } from "./fsutil.js";
+import { O_NOFOLLOW_SAFE, tryLstat, writeFileAtomic } from "./fsutil.js";
 import { errorMessage, isObject, nonEmptyString, type JsonObject } from "./util.js";
 
 export const ENV_SERVER = "EVALCTL_SERVER";
@@ -169,7 +169,7 @@ export function loadConfig(path: string): JsonObject {
   let data: unknown;
   try {
     // Opened without following a link and judged by what was actually opened, so a swap after the checks above changes nothing.
-    const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const fd = openSync(path, constants.O_RDONLY | O_NOFOLLOW_SAFE);
     try {
       if (!fstatSync(fd).isFile()) {
         throw new CliError(`Config path ${path} is not a regular file`, { exitCode: EXIT_RUNTIME });
