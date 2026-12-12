@@ -63,6 +63,8 @@ export interface EvaluationState {
   screenWarnings: Warning[];
   metaStatus: number;
   runBlocked: { error: string; message: string } | null;
+  /** Whether this dashboard takes the tests a person sends with the request (`inline`). */
+  adhocRuns: boolean;
   settleAfterPolls: number;
   outcome: Outcome;
 }
@@ -167,6 +169,7 @@ export function makeEvaluationState(email: string): EvaluationState {
     screenWarnings: [],
     metaStatus: 200,
     runBlocked: null,
+    adhocRuns: true,
     settleAfterPolls: 1,
     outcome: "passed",
   };
@@ -489,9 +492,50 @@ function playableGroup(state: EvaluationState, group: unknown, send: Send): stri
   return callers;
 }
 
+/** An ad-hoc run: the tests travel with the request, the server names them and nothing of them is stored. */
+function previewSent(state: EvaluationState, data: JsonObject, send: Send): void {
+  if (data["keys"] !== undefined || data["group"] !== undefined) {
+    send(422, { error: "inline_with_selection", message: "Send tests of your own, or choose from the catalogue, not both." });
+    return;
+  }
+  if (!state.adhocRuns) {
+    send(503, { error: "adhoc_disabled", message: "This dashboard runs no tests sent with the request." });
+    return;
+  }
+  const documents = stringList(data["inline"]);
+  if (documents.length === 0 || documents.length > 5) {
+    send(422, { error: "invalid_inline", message: "An ad-hoc run takes between one and five tests." });
+    return;
+  }
+  const lane = data["lane"] === "voice" ? "voice" : "text";
+  const ids = documents.map((document, index) => {
+    const named = (yamlField(document, "id") ?? "test").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    return `adhoc-${named === "" ? "test" : named}-000${index + 1}`;
+  });
+  const keys = ids.map((id) => `${lane}:${id}`);
+  const parts = [{ lane, twin: "Example Agent", mode: "single", ids, hub: false, estimated_s: 20 }];
+  const id = randomBytes(16).toString("hex");
+  state.previews.set(id, { keys, parts });
+  send(200, {
+    preview_id: id, revision: state.catalogue.revision, place: PLACE,
+    items: keys.map((key, index) => ({ key, id: ids[index], lane, twin: "Example Agent", title: ids[index] })),
+    parts,
+    inline: { ids, screens: Object.keys(asObject(data["screens"])).sort() },
+    counts: {
+      tests: keys.length, voice_calls: lane === "voice" ? keys.length : 0, written: lane === "text" ? keys.length : 0,
+      jobs: parts.length, sparse: false,
+    },
+    can_run: state.runBlocked === null, run_blocked: state.runBlocked,
+  });
+}
+
 function preview(state: EvaluationState, data: JsonObject, send: Send): void {
   if (data["revision"] !== state.catalogue.revision) {
     send(409, { error: "catalogue_changed", message: "The catalogue changed." });
+    return;
+  }
+  if (data["inline"] !== undefined) {
+    previewSent(state, data, send);
     return;
   }
   const keys = [...new Set(stringList(data["keys"]))];

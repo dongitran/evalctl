@@ -1,3 +1,5 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { addScenario } from "./helpers/fake-evaluation.js";
 import { startFakeServer, type FakeServer } from "./helpers/fake-server.js";
@@ -522,5 +524,126 @@ describe("runs and status", () => {
     expect(flatRun.code).toBe(0);
     expect(flatRun.stdout).toContain("Run flat-run (text, status=passed)");
     expect(flatRun.stdout).not.toContain("CASE_ID");
+  });
+});
+
+describe("run with tests of your own", () => {
+  const YAML = [
+    "id: my-idea",
+    "title: My idea",
+    "family: qa",
+    "twin: Example Agent",
+    "opening: Hi Example Agent, how does this rule behave?",
+    "scenario: A caller asks one focused question.",
+    "expected_outcome: The twin answers it.",
+    "",
+  ].join("\n");
+
+  const write = (name: string, text: string): string => {
+    const path = join(sandbox.dir, name);
+    writeFileSync(path, text);
+    return path;
+  };
+  const sentBody = (): Record<string, unknown> => (fake.lastRequest("POST", PREVIEW)?.body ?? {}) as Record<string, unknown>;
+
+  it("sends a file as the test to run, in the lane asked for, and shows the IDs the server gave it", async () => {
+    write("idea.yaml", YAML);
+    const result = await run(["run", "--file", "idea.yaml", "--lane", "text", "--dry-run"], sandbox);
+    expect(result.code).toBe(0);
+    expect(sentBody()).toEqual({ revision: fake.state.catalogue.revision, hub: false, inline: [YAML], lane: "text" });
+    expect(result.stdout).toContain("Sent    adhoc-my-idea-0001 — not stored");
+    expect(fake.state.evalRequests.size).toBe(0);
+  });
+
+  it("takes the test as text, and reads one from standard input", async () => {
+    const typed = await run(["run", "--text", YAML, "--dry-run", "--json"], sandbox);
+    expect(typed.code).toBe(0);
+    expect(sentBody()["inline"]).toEqual([YAML]);
+    expect(JSON.parse(typed.stdout)).toMatchObject({ dry_run: true, preview: { inline: { ids: ["adhoc-my-idea-0001"] } } });
+
+    const piped = await run(["run", "--file", "-", "--dry-run"], sandbox, { stdin: YAML });
+    expect(piped.code).toBe(0);
+    expect(sentBody()["inline"]).toEqual([YAML]);
+  });
+
+  it("keeps the files first and the texts after them, so the order the server names them in is the order given", async () => {
+    write("one.yaml", YAML);
+    const second = YAML.replace("id: my-idea", "id: other-idea");
+    const result = await run(["run", "--text", second, "--file", "one.yaml", "--dry-run"], sandbox);
+    expect(result.code).toBe(0);
+    expect(sentBody()["inline"]).toEqual([YAML, second]);
+    expect(result.stdout).toContain("adhoc-my-idea-0001, adhoc-other-idea-0002");
+  });
+
+  it("sends the captures a test names and the warnings the person accepted", async () => {
+    write("idea.yaml", YAML);
+    write("flow.txt", "Step 1 Submit\nStep 2 Approve\n");
+    const result = await run(
+      ["run", "--file", "idea.yaml", "--screen", "flow.txt", "--ack", "check-title,check-reference", "--dry-run"], sandbox);
+    expect(result.code).toBe(0);
+    expect(sentBody()).toMatchObject({
+      screens: { "flow.txt": "Step 1 Submit\nStep 2 Approve\n" }, ack_warnings: ["check-title", "check-reference"],
+    });
+    expect(result.stdout).toContain("(captures: flow.txt)");
+  });
+
+  it("refuses the mixtures that would mean two different runs", async () => {
+    write("idea.yaml", YAML);
+    const withIds = await run(["run", "alpha", "--file", "idea.yaml"], sandbox);
+    expect(withIds.code).toBe(2);
+    expect(withIds.stderr).toContain("Run the tests you send, or the catalogue's, not both at once.");
+
+    const withGroup = await run(["run", "--text", YAML, "--group", "alpha,beta"], sandbox);
+    expect(withGroup.code).toBe(2);
+
+    const lonelyScreen = await run(["run", "alpha", "--screen", "flow.txt"], sandbox);
+    expect(lonelyScreen.code).toBe(2);
+    expect(lonelyScreen.stderr).toContain("--screen and --ack belong to a run of tests you send");
+
+    const nothing = await run(["run"], sandbox);
+    expect(nothing.code).toBe(2);
+    expect(nothing.stderr).toContain("--file or --text");
+    expect(fake.requests.length).toBe(0);
+  });
+
+  it("refuses a capture it could not name, two captures of one name, an empty test and a second read of standard input", async () => {
+    write("idea.yaml", YAML);
+    write("Flow Chart.txt", "x\n");
+    const badName = await run(["run", "--file", "idea.yaml", "--screen", "Flow Chart.txt"], sandbox);
+    expect(badName.code).toBe(2);
+    expect(badName.stderr).toContain("named like invoice-view.txt");
+
+    write("flow.txt", "x\n");
+    const twice = await run(["run", "--file", "idea.yaml", "--screen", "flow.txt", "--screen", "flow.txt"], sandbox);
+    expect(twice.code).toBe(2);
+    expect(twice.stderr).toContain("Two captures are both called flow.txt");
+
+    const empty = await run(["run", "--text", "   "], sandbox);
+    expect(empty.code).toBe(2);
+    expect(empty.stderr).toContain("Test 1 is empty.");
+
+    const twoReads = await run(["run", "--file", "-", "--text", "-"], sandbox, { stdin: YAML });
+    expect(twoReads.code).toBe(2);
+    expect(twoReads.stderr).toContain("Standard input can only be read once");
+    expect(fake.requests.length).toBe(0);
+  });
+
+  it("launches what it previewed and reports the request", async () => {
+    write("idea.yaml", YAML);
+    const result = await run(["run", "--file", "idea.yaml", "--lane", "text", "--yes"], sandbox);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toMatch(/Launched eval request [0-9a-f]{32}/);
+    expect(fake.requests.map(({ method, path }) => [method, path])).toEqual([
+      ["GET", "/api/catalogue"], ["POST", PREVIEW], ["POST", REQUESTS],
+    ]);
+    expect(fake.state.evalRequests.size).toBe(1);
+  });
+
+  it("says so when the dashboard runs no tests sent with the request", async () => {
+    fake.state.adhocRuns = false;
+    const result = await run(["run", "--text", YAML, "--dry-run"], sandbox);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("runs no tests sent with the request");
+    expect(fake.state.evalRequests.size).toBe(0);
   });
 });
