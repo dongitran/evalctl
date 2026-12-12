@@ -1,12 +1,17 @@
 import { randomUUID } from "node:crypto";
+import { basename, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { ApiClient } from "../client.js";
 import type { CommandContext, CommandSpec } from "../context.js";
 import { CliError, EXIT_AUTH, EXIT_OK, EXIT_RUN_FAILED, EXIT_RUNTIME, EXIT_VALIDATION } from "../errors.js";
+import { readUtf8File } from "../fsutil.js";
 import { displayText, emitJson, errOut, formatTable, out, resolveDisplayUrl } from "../output.js";
+import { readStdin } from "../prompt.js";
 import { evalRequestSettled } from "../state.js";
 import { asArray, asObject, isObject, nonEmptyString, oneLine, splitCsvList, stringList, type JsonObject } from "../util.js";
-import { confirmAction, yes } from "./common.js";
+import {
+  ack, acknowledgedWarnings, authoringBody, confirmAction, isScreenName, MAX_SCENARIO_BYTES, MAX_SCREEN_BYTES, yes,
+} from "./common.js";
 
 const REQUESTS = "/api/eval-requests";
 const RUNS = "/api/runs";
@@ -15,6 +20,8 @@ const MAX_TIMER_MS = 2_147_483_647;
 const MAX_POLL_RETRIES = 3;
 const MAX_POLL_BACKOFF_MS = 30_000;
 const DECIMAL_NUMBER = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+/** `--file -` and `--text -`: the document arrives on standard input, which can only be read once. */
+const STDIN = "-";
 
 function defaultWaitSleep(ms: number, signal?: AbortSignal): Promise<void> {
   return sleep(ms, undefined, { signal });
@@ -43,6 +50,57 @@ function resolveRunKeys(catalogue: JsonObject, ids: readonly string[], lane: str
   return [...resolved];
 }
 
+/**
+ * The tests a person sends with the run itself: `--file` documents in the order given, then `--text` ones. They are
+ * never stored on the server, so nothing here needs an ID or a name; the server gives each one an ID of its own.
+ */
+async function sentScenarios(ctx: CommandContext): Promise<string[]> {
+  const sources = [
+    ...ctx.optList("file").map((value) => ({ file: true, value })),
+    ...ctx.optList("text").map((value) => ({ file: false, value })),
+  ];
+  const documents: string[] = [];
+  let readStandardInput = false;
+  for (const source of sources) {
+    if (source.value === STDIN) {
+      if (readStandardInput) {
+        throw new CliError("Standard input can only be read once: pass '-' for one test alone.", { exitCode: EXIT_VALIDATION });
+      }
+      readStandardInput = true;
+      // A document is kept as it arrived, line endings normalized as `readUtf8File` does: its last line break is its own.
+      documents.push((await readStdin(ctx.io.stdin, { keepTrailingNewline: true })).replace(/\r\n?/g, "\n"));
+      continue;
+    }
+    documents.push(source.file ? readUtf8File(resolve(ctx.io.cwd, source.value), MAX_SCENARIO_BYTES) : source.value);
+  }
+  for (const [index, document] of documents.entries()) {
+    if (document.trim() === "") {
+      throw new CliError(`Test ${index + 1} is empty.`, { exitCode: EXIT_VALIDATION });
+    }
+    if (Buffer.byteLength(document, "utf8") > MAX_SCENARIO_BYTES) {
+      throw new CliError(`Test ${index + 1} is longer than ${MAX_SCENARIO_BYTES} bytes.`, { exitCode: EXIT_VALIDATION });
+    }
+  }
+  return documents;
+}
+
+/** The captures the sent tests name, by their file names: the server reads a reference by name, never by path. */
+function sentScreens(ctx: CommandContext): Record<string, string> {
+  const screens: Record<string, string> = {};
+  for (const option of ctx.optList("screen")) {
+    const path = resolve(ctx.io.cwd, option);
+    const name = basename(path);
+    if (!isScreenName(name)) {
+      throw new CliError(`A capture is named like invoice-view.txt (got '${basename(path)}').`, { exitCode: EXIT_VALIDATION });
+    }
+    if (name in screens) {
+      throw new CliError(`Two captures are both called ${name}.`, { exitCode: EXIT_VALIDATION });
+    }
+    screens[name] = readUtf8File(path, MAX_SCREEN_BYTES);
+  }
+  return screens;
+}
+
 function printPreview(preview: JsonObject): void {
   const place = asObject(preview["place"]);
   const counts = asObject(preview["counts"]);
@@ -56,6 +114,12 @@ function printPreview(preview: JsonObject): void {
   out(`Counts  tests=${displayText(counts["tests"] ?? asArray(preview["items"]).length)}, ` +
     `voice_calls=${displayText(counts["voice_calls"] ?? 0)}, written=${displayText(counts["written"] ?? 0)}, ` +
     `parts=${displayText(counts["jobs"] ?? parts.length)}, estimated=${estimated}`);
+  const sent = asObject(preview["inline"]);
+  const sentIds = stringList(sent["ids"]);
+  if (sentIds.length > 0) {
+    const captures = stringList(sent["screens"]);
+    out(`Sent    ${sentIds.join(", ")}${captures.length === 0 ? "" : ` (captures: ${captures.join(", ")})`} — not stored`);
+  }
   for (const part of parts) {
     const seconds = part["estimated_s"];
     const est = typeof seconds === "number" ? `${seconds}s` : "unknown";
@@ -239,6 +303,7 @@ async function waitForRequest(
 }
 
 async function run(ctx: CommandContext): Promise<number> {
+  const sends = ctx.optList("file").length + ctx.optList("text").length > 0;
   const idFlags = ctx.optList("id");
   if (idFlags.length > 0 && splitCsvList(idFlags).length === 0) {
     throw new CliError("--id must list at least one scenario ID or variant key.", { exitCode: EXIT_VALIDATION });
@@ -250,9 +315,18 @@ async function run(ctx: CommandContext): Promise<number> {
   if (groupFlags.length > 0 && group.length === 0) {
     throw new CliError("--group must list at least one scenario ID.", { exitCode: EXIT_VALIDATION });
   }
-  if (ids.length === 0 && group.length === 0) {
-    throw new CliError("Specify at least one scenario ID, variant key or --group.", { exitCode: EXIT_VALIDATION });
+  // What the command means is settled before a single file is opened, so a mixture is refused for what it says.
+  if (sends && (ids.length > 0 || group.length > 0)) {
+    throw new CliError("Run the tests you send, or the catalogue's, not both at once.", { exitCode: EXIT_VALIDATION });
   }
+  if (!sends && (ctx.optList("screen").length > 0 || ctx.optList("ack").length > 0)) {
+    throw new CliError("--screen and --ack belong to a run of tests you send (--file or --text).", { exitCode: EXIT_VALIDATION });
+  }
+  if (ids.length === 0 && group.length === 0 && !sends) {
+    throw new CliError("Specify at least one scenario ID, variant key, --group, --file or --text.", { exitCode: EXIT_VALIDATION });
+  }
+  const sent = sends ? await sentScenarios(ctx) : [];
+  const screens = sends ? sentScreens(ctx) : {};
   const interval = secondsOption(ctx, "poll-interval", 5);
   const timeout = secondsOption(ctx, "timeout", 7200);
   const client = ctx.client();
@@ -262,7 +336,17 @@ async function run(ctx: CommandContext): Promise<number> {
   if (revision === undefined) {
     throw new CliError("No readable evaluation channel in scope for this account.", { exitCode: EXIT_AUTH });
   }
-  const keys = ids.some((id) => !id.includes(":")) ? resolveRunKeys(catalogue, ids, ctx.opt("lane")) : ids;
+  const lane = ctx.opt("lane");
+  if (sends) {
+    const body = authoringBody({
+      revision, hub: ctx.flag("hub"), inline: sent,
+      ...(Object.keys(screens).length > 0 ? { screens } : {}),
+      ...acknowledgedWarnings(ctx),
+      ...(lane === undefined ? {} : { lane }),
+    });
+    return previewAndLaunch(ctx, client, body, interval, timeout);
+  }
+  const keys = ids.some((id) => !id.includes(":")) ? resolveRunKeys(catalogue, ids, lane) : ids;
   let groupIds = group;
   if (group.length === 1 && group[0] === "default") {
     const groupInfo = asObject(catalogue["group"]);
@@ -275,11 +359,16 @@ async function run(ctx: CommandContext): Promise<number> {
       );
     }
   }
-  const { body: preview } = await client.request("POST", `${REQUESTS}/preview`, {
-    jsonBody: {
-      revision, hub: ctx.flag("hub"), ...(keys.length > 0 ? { keys } : {}), ...(group.length > 0 ? { group: { ids: groupIds } } : {}),
-    },
-  });
+  return previewAndLaunch(ctx, client, {
+    revision, hub: ctx.flag("hub"), ...(keys.length > 0 ? { keys } : {}), ...(group.length > 0 ? { group: { ids: groupIds } } : {}),
+  }, interval, timeout);
+}
+
+/** Preview what the body selects, then launch it unless this is a dry run or the server says the account may not. */
+async function previewAndLaunch(
+  ctx: CommandContext, client: ApiClient, previewBody: JsonObject, interval: number, timeout: number,
+): Promise<number> {
+  const { body: preview } = await client.request("POST", `${REQUESTS}/preview`, { jsonBody: previewBody });
   if (!ctx.global.json) {
     printPreview(preview);
   }
@@ -384,10 +473,27 @@ async function status(ctx: CommandContext): Promise<number> {
 export const runCommands: readonly CommandSpec[] = [
   {
     name: "run", summary: "Preview and launch an evaluation run",
-    usage: "run [<id|key>...] [--lane voice|text] [--group IDS] [--hub] [--yes] [--wait]", positionals: { min: 0, max: 2000 },
+    usage: "run [<id|key>...] [--file PATH] [--text YAML] [--screen PATH] [--lane voice|text] [--group IDS] [--hub] [--yes] [--wait]",
+    positionals: { min: 0, max: 2000 },
     options: {
       id: { type: "string", multiple: true, placeholder: "ID", description: "Scenario ID or variant key (repeatable or comma-separated)" },
-      lane: { type: "string", placeholder: "LANE", choices: ["voice", "text"], description: "Lane to run a bare scenario ID in (default: every lane it has)" },
+      file: {
+        type: "string", multiple: true, placeholder: "PATH",
+        description: "Run a scenario YAML of your own, which the server never stores; '-' reads standard input (repeatable, not with IDs)",
+      },
+      text: {
+        type: "string", multiple: true, placeholder: "YAML",
+        description: "The same test as text instead of a file; '-' reads standard input (repeatable, not with IDs)",
+      },
+      screen: {
+        type: "string", multiple: true, placeholder: "PATH",
+        description: "A capture a sent test names, taken under its file name (repeatable, with --file or --text)",
+      },
+      ack,
+      lane: {
+        type: "string", placeholder: "LANE", choices: ["voice", "text"],
+        description: "Lane to run a bare scenario ID or a sent test in (default: every lane it has)",
+      },
       group: {
         type: "string", multiple: true, placeholder: "IDS",
         description: "Scenario IDs for one test with several callers at once, one ID per caller, comma-separated; 'default' lets the server choose",

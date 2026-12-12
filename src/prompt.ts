@@ -176,8 +176,11 @@ export function promptPassword(question: string, io: PromptIO): Promise<string> 
 /** The most `--password-stdin` reads: a password is a few bytes, and a stray file must not be buffered whole. */
 export const MAX_STDIN_BYTES = 64 * 1024;
 
-/** Everything on the stream (at most 64 KiB), with the trailing line break(s) removed: a password piped by `echo` or a file. */
-export function readStdin(input: NodeJS.ReadableStream): Promise<string> {
+/**
+ * Everything on the stream (at most 64 KiB), with the trailing line break(s) removed: a password piped by `echo` or a
+ * file. `keepTrailingNewline` keeps the text exactly as it arrived, for a document whose last line break is its own.
+ */
+export function readStdin(input: NodeJS.ReadableStream, options: { keepTrailingNewline?: boolean } = {}): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
@@ -199,7 +202,8 @@ export function readStdin(input: NodeJS.ReadableStream): Promise<string> {
     }
     function onEnd(): void {
       cleanup();
-      resolve(Buffer.concat(chunks).toString("utf8").replace(/[\r\n]+$/, ""));
+      const text = Buffer.concat(chunks).toString("utf8");
+      resolve(options.keepTrailingNewline === true ? text : text.replace(/[\r\n]+$/, ""));
     }
     function onError(err: Error): void {
       cleanup();

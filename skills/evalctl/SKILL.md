@@ -77,6 +77,7 @@ printf '%s\n' "$EVAL_PASSWORD" | evalctl login \
 | | `screen upload [--name NAME] <file>` | Upload or update UTF-8 `.txt` screen capture |
 | | `screen delete [--yes] <name>` | Delete an unused server screen capture |
 | **Runs** | `run [<id\|key>...]` | `--id`, `--lane voice\|text`, `--group IDS\|default`, `--hub`, `--yes`, `--wait`, `--poll-interval`, `--timeout` |
+| | `run --file PATH` / `run --text YAML` | Run tests sent with the request, never stored: repeatable, `-` reads stdin once, plus `--screen PATH`, `--ack CODE`, `--lane`; never with IDs or `--group` |
 | | `runs` | `--lane voice\|text\|all`, `--status passed\|failed\|incomplete\|all`, `--limit` (>=1, default 20), `--offset` (>=0), `-q/--search` |
 | | `status <request-id\|run-id>` | 32 lowercase hex chars (`^[0-9a-f]{32}$`) queries eval request; other IDs query run and cases |
 
@@ -120,10 +121,11 @@ evalctl push beta.yaml --create --summary "Add initial Acme Docs scenario" --jso
 
 Validation passes only when HTTP status is `200`, `ok === true`, and `can_save === true`. On `ok: true, can_save: false` (exit `2`), read `unacked_warnings[].code`:
 - Fix real errors (`errors[]`) or unintended warnings in YAML first.
-- Pass `--ack CODE` (repeatable or comma-separated) to `validate`, `push`, `fork`, `rollback`, or `restore` only for verified intentional warnings:
+- Pass `--ack CODE` (repeatable or comma-separated) to `validate`, `push`, `fork`, `rollback`, `restore`, or `run` only for verified intentional warnings:
   ```sh
   evalctl push beta.yaml --ack check-title,check-reference --summary "Intentional title wording" --json
   ```
+- On `run`, `--ack` applies to the tests sent with that request (`--file`/`--text`) and is refused without them.
 
 ### 4. Modify a Git-Managed Scenario
 
@@ -175,6 +177,23 @@ evalctl screen delete --yes old-screen.txt --json
    - `--poll-interval` (default `5`) and `--timeout` (default `7200`) require positive finite seconds.
    - Wait polling retries up to 3 consecutive transient errors (`408`, `429`, `5xx`, or non-TLS network faults) honoring `Retry-After` (capped at `max(30s, interval)`). Non-wait calls auto-retry `429` up to 2 times when `Retry-After <= 5s`.
    - **Never re-launch blindly after timeout, `SIGINT`, or poll error.** The request keeps running on the server. Read `request.id` (or `request_id` on timeout/interrupt/poll errors) and resume via `evalctl status <id> --json` or `evalctl runs --lane text --limit 10 --json`.
+
+### 8. Run a Test Without Storing It
+
+A server that allows it takes the test with the request itself: it is validated by the same rules a stored scenario is, given an ID of the `adhoc-` namespace, run, and never written to the catalogue. Use it to try an idea out; use `push` when the test is one the team keeps.
+
+```sh
+evalctl run --file ./idea.yaml --lane text --dry-run --json     # preview: `preview.inline.ids` are the IDs the server gave
+evalctl run --file ./idea.yaml --lane text --yes --wait --json  # launch and wait
+cat idea.yaml | evalctl run --file - --lane text --yes          # '-' reads standard input, at most once per command
+evalctl run --text "$(cat idea.yaml)" --screen ./flow.txt --ack check-title --yes
+```
+
+- `--file` and `--text` are repeatable and may be mixed; the files are sent first, in the order given, then the texts. They never travel with scenario IDs or `--group` (exit `2`).
+- `--screen PATH` sends a capture under its file name (`^[a-z0-9][a-z0-9-]{0,63}\.txt$`); a Git capture of that name wins over it on the server. Two captures of one name, or `--screen`/`--ack` without a sent test, exit `2`.
+- Limits: 5 tests, 64 KiB each, 10 captures, 192 KiB for the whole request.
+- `503 adhoc_disabled` (exit `1`) means the server was not switched on for this; `403 edit_not_granted` (exit `3`) means the account may not author here. `GET /api/scenarios/meta` answers `adhoc_runs` for the account asking.
+- The run is an ordinary one afterwards: `evalctl runs --lane text` lists it and `evalctl status <request-id|run-id>` shows its cases, under the `adhoc-` IDs.
 
 ## Exit Codes & JSON Output Contracts (`--json`)
 

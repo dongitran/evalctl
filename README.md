@@ -85,8 +85,22 @@ Use `--ack CODE` with `validate`, `push`, `fork`, `rollback`, and `restore`. Rep
 | Command | What it does |
 | --- | --- |
 | `run [<id\|key>...] [--lane LANE] [--group IDS] [--wait]` | Preview and launch an evaluation. Add selections with `--id`, run several scenarios at once as one test with `--group ID,ID` (repeatable; `--group default` uses the server's default group; an empty list is an error and a duplicate is sent as typed, for the server to refuse), or enable supported screen sharing with `--hub`. |
+| `run --file PATH \| --text YAML [--screen PATH] [--ack CODE]` | Run a test sent with the request instead of one from the catalogue. Both options are repeatable and may be mixed, and `-` reads one document from standard input. |
 | `runs [--lane LANE] [--status STATUS] [-q TEXT]` | List runs. `--lane` accepts `voice`, `text` and `all`; `--status` accepts `passed`, `failed`, `incomplete` and `all`. Page through results with `--limit` (positive integer, default 20) and `--offset` (non-negative integer). |
 | `status <request-id\|run-id>` | Inspect an evaluation request or an individual run and its cases. |
+
+#### Tests sent with the run
+
+A server that allows it runs a test that travels with the request. It is checked by the same rules a stored scenario is, the server gives it an ID in the `adhoc-` namespace, and nothing of it is written to the catalogue: use it to try an idea out, and `push` for a test the team keeps.
+
+```sh
+evalctl run --file ./idea.yaml --lane text --dry-run     # preview; the IDs are in preview.inline.ids
+evalctl run --file ./idea.yaml --lane text --yes --wait  # launch and follow it
+cat idea.yaml | evalctl run --file - --lane text --yes   # '-' reads standard input, once per command
+evalctl run --text "$(cat idea.yaml)" --screen ./flow.txt --ack check-title --yes
+```
+
+The files are sent first in the order given, then the `--text` documents. A sent test never travels with scenario IDs or `--group`, and `--screen` and `--ack` are refused without one. A capture is sent under its file name, which must look like `invoice-view.txt`; the server prefers its own Git capture of that name. At most five tests of 64 KiB each, ten captures, and 192 KiB for the whole request. A server that was not switched on for this answers `503 adhoc_disabled` (exit 1), and an account that may not author there gets `403 edit_not_granted` (exit 3); `whoami` and `doctor` show what the server says about the account. Afterwards the run is an ordinary one: `runs` lists it and `status` shows its cases under the `adhoc-` IDs.
 
 Bare scenario IDs expand to the available lanes. Use `--lane` or a key such as `text:alpha` to pick one. Use `--yes` to confirm launch in scripts: without a terminal, a command that needs confirmation exits with code 1 and tells you to pass `--yes`. With `--wait`, set positive finite seconds using `--poll-interval` (default 5) and `--timeout` (default 7200). Polling retries up to 3 consecutive transient errors (408, 429, 5xx, or non-TLS network faults) honoring `Retry-After`, and preserves `request_id` (with an `evalctl status <id>` follow-up) on poll error, timeout, or Ctrl+C while the server continues the request.
 
